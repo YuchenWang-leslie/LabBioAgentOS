@@ -404,7 +404,23 @@ def test_gold_review_compares_content_with_exact_parent(tmp_path):
         _, parent = _gold(service, owner)
         proposal = _proposal(service, owner, parent_skill_id=parent.skill_id, parent_version=1)
         comparison = local_workspace_cli.gold_review_comparison(service, proposal, owner)
-        assert comparison == {"skill_id": str(parent.skill_id), "skill_version": 1, "fields": {}}
+        assert comparison["skill_id"] == str(parent.skill_id)
+        assert comparison["skill_version"] == 1
+        assert comparison["fields"] == {}
+        assert comparison["reference_kind"] == "APPROVED_PARENT"
+        assert comparison["sections"]["changed"] == comparison["sections"]["removed"] == []
+        assert {"name", "description", "decision_rules"}.issubset(comparison["sections"]["preserved"])
+        assert comparison["decision_rules"] == {
+            "added": {}, "changed": {}, "removed": {}, "preserved": {},
+        }
+        assert comparison["parent_status"] == {
+            "skill_id": str(parent.skill_id), "parent_version": 1, "latest_version": 1,
+            "stale": False, "update_allowed": True,
+        }
+        assert comparison["evolution"] == {
+            "kind": "UPDATE", "parent_skill_id": str(parent.skill_id), "parent_version": 1,
+            "source_usage_record_id": None,
+        }
     finally:
         close_personal_gold(service)
 
