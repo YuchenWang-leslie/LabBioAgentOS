@@ -116,6 +116,12 @@ def _list_items(values) -> str:
     return "\n".join("- " + value.replace("\n", "\n  ") for value in values) + "\n\n"
 
 
+def _reference_details(title: str, content: str) -> str:
+    if not content:
+        return ""
+    return f"<details>\n<summary>{title}</summary>\n\n{content}</details>\n\n"
+
+
 def _parent_reference(skill) -> str:
     if skill.parent_skill_id is None:
         return ""
@@ -228,45 +234,51 @@ def _markdown(skill, *, advisory_review=None) -> bytes:
         ("Collaboration Guidance", procedure.agent_collaboration_guidance),
     ]
     hints = [(title, items) for title, items in hint_sections if items]
+    supplemental = ""
     if hints:
-        text += "## Recorded Direction Hints\n\n"
+        supplemental += "## Recorded Direction Hints\n\n"
         for title, items in hints:
-            text += f"### {title}\n\n" + _list_items(items)
+            supplemental += f"### {title}\n\n" + _list_items(items)
 
     if procedure.reusable_principles:
-        text += "## Reusable Principles\n\n"
-        text += _list_items(procedure.reusable_principles)
+        supplemental += "## Reusable Principles\n\n"
+        supplemental += _list_items(procedure.reusable_principles)
 
     if procedure.validation_expectations:
-        text += "## Validation Expectations\n\n"
-        text += _list_items(procedure.validation_expectations)
+        supplemental += "## Validation Expectations\n\n"
+        supplemental += _list_items(procedure.validation_expectations)
 
     if procedure.known_failure_modes:
-        text += "## Known Failure Modes\n\n"
-        text += _list_items(procedure.known_failure_modes)
+        supplemental += "## Known Failure Modes\n\n"
+        supplemental += _list_items(procedure.known_failure_modes)
 
     if procedure.debug_lessons:
-        text += "## Debug Lessons\n\n"
-        text += _list_items(procedure.debug_lessons)
+        supplemental += "## Debug Lessons\n\n"
+        supplemental += _list_items(procedure.debug_lessons)
+
+    text += (_reference_details("Supplemental guidance (original recorded content)", supplemental)
+             if procedure.decision_rules else supplemental)
 
     if procedure.known_limitations:
         text += "## Known Limitations\n\n"
         text += _list_items(procedure.known_limitations)
 
     if procedure.adaptation_points:
-        text += "## Adaptation Points\n\n"
-        text += "These decisions belong to the future task; the Gold does not prescribe them.\n\n"
+        adaptation = "## Adaptation Points\n\n"
+        adaptation += "These decisions belong to the future task; the Gold does not prescribe them.\n\n"
         for index, point in enumerate(procedure.adaptation_points, 1):
-            text += f"### Decision {index}\n\n**{point.decision}**\n\n"
+            adaptation += f"### Decision {index}\n\n**{point.decision}**\n\n"
             if point.evidence_requirements:
-                text += "**Required evidence:**\n"
-                text += _list_items(point.evidence_requirements)
+                adaptation += "**Required evidence:**\n"
+                adaptation += _list_items(point.evidence_requirements)
             if point.selection_considerations:
-                text += "**Selection considerations:**\n"
-                text += _list_items(point.selection_considerations)
+                adaptation += "**Selection considerations:**\n"
+                adaptation += _list_items(point.selection_considerations)
             if point.revalidation_requirements:
-                text += "**Revalidation after choice:**\n"
-                text += _list_items(point.revalidation_requirements)
+                adaptation += "**Revalidation after choice:**\n"
+                adaptation += _list_items(point.revalidation_requirements)
+        text += (_reference_details("Adaptation points (original recorded content)", adaptation)
+                 if procedure.decision_rules else adaptation)
 
     if procedure.input_contract_ids or procedure.output_contract_ids:
         text += "## Contracts\n\n"

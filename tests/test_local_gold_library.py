@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -28,13 +29,13 @@ def library(tmp_path):
 
 
 def _propose(service, principal, name="Fixture notes", tags=("review",), parent=None,
-             decision_rules=(), advisory_review=None):
+             decision_rules=(), advisory_review=None, procedure=None):
     source = SkillSourceBundle(source_run_id=uuid4(), final_status=RunStatus.COMPLETED,
                                workflow_stage_path=(), trace_event_ids=(uuid4(),))
     service.store.save_source_bundle(source)
     return service.create_proposal(source.bundle_id, SkillCuratorDraft(
         proposed_name=name, description="Synthetic catalog fixture, not scientific guidance.",
-        procedure=SkillProcedureDraft(
+        procedure=procedure or SkillProcedureDraft(
             applicability="Applies only to this test fixture.",
             workflow_outline=("Read the fixture statement.", "Record its supplied label."),
             reusable_principles=("Preserve the fixture label.",),
@@ -240,6 +241,100 @@ def test_decision_rules_preserve_authored_kinds_conditions_and_checks(library):
     export_gold_library(service, principal)
     assert path.read_text() == body
     assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
+
+
+def _supplemental_procedure(*, decision_rules=()):
+    from labbioagentos.skills.models import SkillAdaptationPoint
+
+    return SkillProcedureDraft(
+        applicability="Synthetic presentation fixture only.", workflow_outline=("Read the fixture.",),
+        execution_guidance=("Execution fixture, line one.\nLine two remains in the same item.",),
+        parameter_guidance=("Parameter fixture guidance.",),
+        agent_collaboration_guidance=("Collaboration fixture guidance.",),
+        reusable_principles=("Reusable fixture principle.",),
+        validation_expectations=("Supplemental fixture validation.",),
+        known_failure_modes=("Supplemental fixture failure mode.",),
+        debug_lessons=("Supplemental fixture debug lesson.",),
+        known_limitations=("Visible fixture limitation.",),
+        adaptation_points=(SkillAdaptationPoint(
+            decision="Original fixture decision.", evidence_requirements=("Original fixture evidence.",),
+            selection_considerations=("Original fixture consideration.",),
+            revalidation_requirements=("Original fixture revalidation.",),
+        ),),
+        input_contract_ids=("fixture-input",), output_contract_ids=("fixture-output",),
+        decision_rules=decision_rules,
+    )
+
+
+def test_structured_guide_folds_original_references_but_keeps_decisions_and_limits_visible(library):
+    from labbioagentos.local_gold_library import _content_hash, _markdown
+    from labbioagentos.skills.models import SkillCuratorAudit, SkillDecisionRule
+
+    root, service, principal = library
+    rule = SkillDecisionRule(rule_id="fixture-conditional", kind="CONDITIONAL",
+                             guidance="Visible fixture rule.", applies_when="Visible fixture condition.",
+                             validation="Visible fixture rule validation.")
+    gold = _approve(service, principal, procedure=_supplemental_procedure(decision_rules=(rule,)),
+                    advisory_review=SkillCuratorAudit(summary="Visible fixture review.", findings=()))
+    before = service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0]
+    content_hash = _content_hash(gold)
+    export_gold_library(service, principal)
+    path = root / _export_dirname(gold) / "skill.md"
+    body = path.read_text()
+    details = re.findall(r"<details>\n<summary>[^\n]*</summary>\n\n(.*?)</details>\n\n", body, re.S)
+    assert len(details) == 2
+    # The folded sections retain the exact prior rendered content, including continuation indentation.
+    legacy = _markdown(gold.model_copy(update={
+        "procedure": gold.procedure.model_copy(update={"decision_rules": ()}),
+    })).decode()
+    assert details[0] == "## Recorded Direction Hints" + legacy.split(
+        "## Recorded Direction Hints", 1)[1].split("## Known Limitations", 1)[0]
+    assert details[1] == "## Adaptation Points" + legacy.split(
+        "## Adaptation Points", 1)[1].split("## Contracts", 1)[0]
+    visible = re.sub(r"<details>.*?</details>\n\n", "", body, flags=re.S)
+    for value in (rule.guidance, rule.applies_when, rule.validation, gold.procedure.applicability,
+                  gold.procedure.workflow_outline[0], gold.procedure.known_limitations[0],
+                  "## Contracts", "fixture-input", "fixture-output", "Visible fixture review.",
+                  "## Evidence and Version", str(gold.source_run_id)):
+        assert value in visible
+    assert "## Recorded Direction Hints" not in visible and "## Adaptation Points" not in visible
+    assert _content_hash(gold) == content_hash
+    assert f"| Content SHA256 | {content_hash} |" in body
+    assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
+    export_gold_library(service, principal)
+    assert path.read_text() == body
+
+
+def test_structured_guide_with_no_original_reference_sections_has_no_empty_details(library):
+    from labbioagentos.local_gold_library import _markdown
+    from labbioagentos.skills.models import SkillDecisionRule
+
+    _, service, principal = library
+    rule = SkillDecisionRule(rule_id="fixture-rule", kind="PRESERVE", guidance="Visible rule.",
+                             applies_when="Fixture only.", validation="Check fixture.")
+    procedure = SkillProcedureDraft(applicability="Fixture only.", workflow_outline=("Fixture step.",),
+                                    known_limitations=("Visible limitation.",), decision_rules=(rule,))
+    body = _markdown(_approve(service, principal, procedure=procedure)).decode()
+    assert "<details>" not in body
+    assert "Visible limitation." in body and "Visible rule." in body
+
+
+def test_no_rule_guide_retains_exact_legacy_rendered_bytes():
+    from datetime import datetime, timezone
+    from labbioagentos.local_gold_library import _markdown
+    from labbioagentos.skills.models import GoldSkill, SkillProcedure
+
+    gold = GoldSkill(
+        skill_id=UUID(int=1), version=1, name="Synthetic presentation fixture",
+        description="No scientific task or result.", scope=SkillScope.PERSONAL,
+        source_run_id=UUID(int=2), source_bundle_id=UUID(int=3), source_proposal_id=UUID(int=4),
+        owner_user_id="USER1", lab_id="fixture-lab", approved_by="USER1",
+        approved_at=datetime(2026, 11, 30, tzinfo=timezone.utc),
+        procedure=SkillProcedure(**_supplemental_procedure().model_dump()),
+    )
+    body = _markdown(gold)
+    assert b"<details>" not in body
+    assert hashlib.sha256(body).hexdigest() == "2c6507b860ec0a09c92122ad2401265774fa12ece8f304c455cab3bdf41c536a"
 
 
 def test_renderer_escapes_table_metadata_and_keeps_multiline_guidance(library):
