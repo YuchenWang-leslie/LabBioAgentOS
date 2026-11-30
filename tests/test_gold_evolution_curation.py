@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel
 
 from labbioagentos import (
     InMemoryTraceSink, LocalArtifactStore, Project, RunStatus, RunTraceRecorder,
@@ -55,6 +56,20 @@ def fixture_feedback_checks(payload, *, draft_field="description", resolution="N
             for item in payload.get("feedback_catalog", ())]
 
 
+def fixture_audit_response(response_model, value):
+    """Adapt fixture checks to fixed feedback slots without changing their judgments."""
+    checks_type = response_model.model_fields["checks"].annotation
+    if isinstance(checks_type, type) and issubclass(checks_type, BaseModel):
+        slots = {}
+        for check in value["checks"]:
+            entry = {key: item for key, item in check.items()
+                     if key not in {"feedback_id", "feedback_quote"}}
+            entry.setdefault("rule_ids", [])
+            slots[check["feedback_id"].replace(".", "_")] = entry
+        value = {**value, "checks": slots}
+    return response_model.model_validate_json(json.dumps(value))
+
+
 class RecordingInvoker:
     def __init__(self):
         self.requests = []
@@ -70,10 +85,10 @@ class RecordingInvoker:
                 assessment="INSUFFICIENT_EVIDENCE", explanation="No delivery evidence.",
             )
         if issubclass(response_model, SkillCuratorAudit):
-            return response_model.model_validate_json(json.dumps({
+            return fixture_audit_response(response_model, {
                 "summary": "Advisory review", "findings": [],
                 "checks": fixture_feedback_checks(payload),
-            }))
+            })
         if issubclass(response_model, SkillUpdatePatch):
             edits = [{"field": "proposed_name", "value": "Agent-written change"}]
             if issubclass(response_model, SkillStructuredUpdatePatch):
@@ -173,12 +188,12 @@ async def test_audited_auto_fork_survives_optional_refinement_timeout(source):
             if response_model is SkillEvolutionDecision:
                 return SkillEvolutionDecision(action="FORK", reason="The designs have different units.")
             if issubclass(response_model, SkillCuratorAudit):
-                return response_model.model_validate_json(json.dumps({
+                return fixture_audit_response(response_model, {
                     "summary": "Check the boundaries of the draft.",
                     "checks": fixture_feedback_checks(json.loads(request)),
                     "findings": [{"category": "UNSUPPORTED_BY_SOURCE", "draft_field": "description",
                                   "statement": "Check the reported scope.", "rationale": "Review is needed."}],
-                }))
+                })
             if response_model is SkillAdaptiveCuratorDraft and "audit" in json.loads(request):
                 raise KernelDeadlineExceededError()
             return await super().invoke(instructions=instructions, request=request, response_model=response_model)

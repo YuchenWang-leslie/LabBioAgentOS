@@ -10,7 +10,8 @@ from labbioagentos.skills.curator import SkillCuratorError, TypedAuditedAdaptive
 from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit, SkillProcedureDraft
 from labbioagentos.skills.updates import SkillStructuredUpdatePatch, SkillUpdatePatch
 from test_gold_evolution_curation import (
-    RecordingInvoker, approved_use, fixture_decision_rule, fixture_feedback_checks, source,
+    RecordingInvoker, approved_use, fixture_audit_response, fixture_decision_rule,
+    fixture_feedback_checks, source,
 )
 from test_local_gold import principal, service
 
@@ -40,11 +41,11 @@ class PatchInvoker(RecordingInvoker):
             findings = [{"category": "UNSUPPORTED_BY_SOURCE", "draft_field": "description",
                          "statement": "Clarify this description.", "rationale": "It is ambiguous."}]
             needs_revision = self.request_revision and self.audit_count == 1
-            return response_model.model_validate_json(json.dumps({
+            return fixture_audit_response(response_model, {
                 "summary": "Review.", "findings": findings if needs_revision else [],
                 "checks": fixture_feedback_checks(payload,
                     resolution="UNRESOLVED" if needs_revision else "NOT_ASSESSED"),
-            }))
+            })
         return await super().invoke(instructions=instructions, request=request, response_model=response_model)
 
 

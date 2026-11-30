@@ -8,7 +8,7 @@ from labbioagentos import SkillDecisionError, local_gold
 from labbioagentos.skills.curator import TypedAuditedAdaptiveSkillCurator
 from labbioagentos.skills.models import SkillCuratorAudit, SkillProcedureDraft
 from labbioagentos.skills.updates import SkillUpdatePatch
-from test_gold_evolution_curation import approved_use, fixture_feedback_checks, source
+from test_gold_evolution_curation import approved_use, fixture_audit_response, fixture_feedback_checks, source
 from test_gold_partial_update import RichDraftInvoker
 from test_local_gold import principal, service
 
@@ -30,7 +30,7 @@ class FeedbackInvoker:
             }))
         assert issubclass(response_model, SkillCuratorAudit)
         self.audit_count += 1
-        return response_model.model_validate_json(json.dumps({
+        return fixture_audit_response(response_model, {
             "summary": "Advisory feedback disposition.",
             "checks": fixture_feedback_checks(payload, draft_field="procedure.applicability",
                 resolution="UNRESOLVED" if self.audit_count == 1 else "RESOLVED",
@@ -41,7 +41,7 @@ class FeedbackInvoker:
                           "statement": "The requested field correction remains unresolved.",
                           "rationale": "An explanation in another field does not remove this conflict."}]
                          if self.audit_count == 1 else []),
-        }))
+        })
 
 
 def jsonl_observer(path):

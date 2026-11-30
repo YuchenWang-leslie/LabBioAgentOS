@@ -7,9 +7,10 @@ import pytest
 
 from labbioagentos import local_gold
 from labbioagentos.skills.curator import SkillCuratorError, TypedAuditedAdaptiveSkillCurator, _feedback_catalog
-from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit, SkillFeedbackAudit
+from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit, SkillFeedbackAudit, skill_feedback_audit_model
+from pydantic import ValidationError
 from labbioagentos.skills.updates import SkillUpdatePatch
-from test_gold_evolution_curation import RecordingInvoker, source
+from test_gold_evolution_curation import RecordingInvoker, source, fixture_audit_response
 from test_local_gold import principal, service
 
 
@@ -80,7 +81,7 @@ class MappedInvoker(UncheckedInvoker):
             return response_model.model_validate_json(json.dumps({'edits':edits}))
         if issubclass(response_model, SkillFeedbackAudit):
             self.audit_count += 1
-            checks = [{'feedback_id':item['feedback_id'], 'draft_field':'procedure.decision_rules.identity',
+            checks = [{'feedback_id':item['feedback_id'], 'draft_field':'procedure.decision_rules',
                        'evidence_ids':[], 'rule_ids':['identity'], 'feedback_quote':'A fake quote to be replaced.',
                        'resolution':('UNRESOLVED' if self.refine and self.audit_count==1 else self.resolution),
                        'rationale':'Retain valid identity alignment; adjust only the requested wording.'}
@@ -89,7 +90,7 @@ class MappedInvoker(UncheckedInvoker):
             if self.violation=='duplicate':checks[-1]=checks[0]
             if self.violation=='unknown_id':checks[-1]['feedback_id']='invented'
             if self.violation=='unknown_rule':checks[-1]['rule_ids']=['invented']
-            return response_model.model_validate_json(json.dumps({'summary':'Review.', 'findings':[], 'checks':checks}))
+            return fixture_audit_response(response_model, {'summary':'Review.', 'findings':[], 'checks':checks})
         return await super().invoke(instructions=instructions, request=request, response_model=response_model)
 
 
@@ -159,3 +160,32 @@ def test_explicit_unassessed_feedback_check_roundtrips_through_typed_finalizatio
         'evidence_ids':[],'rule_ids':[],'resolution':'NOT_ASSESSED','rationale':'No scientific verdict.'}]}
     parsed=SkillFeedbackAudit.model_validate_json(json.dumps(value))
     assert SkillFeedbackAudit.model_validate_json(parsed.model_dump_json())==parsed
+
+
+@pytest.mark.parametrize('violation',['missing_slot','extra_slot','unknown_rule','empty_rule_location','compound_field'])
+def test_feedback_wire_schema_requires_each_fixed_slot_and_exact_locations(violation):
+    catalog=_feedback_catalog('Context.\nA requested change.')
+    model=skill_feedback_audit_model(catalog,('identity',))
+    check={'draft_field':'procedure.decision_rules','rule_ids':['identity'],
+           'resolution':'RESOLVED','evidence_ids':[],'rationale':'Retained current valid guidance.'}
+    value={'summary':'Review.','findings':[], 'checks':{'feedback_001':dict(check),'feedback_002':dict(check)}}
+    if violation=='missing_slot':del value['checks']['feedback_001']
+    elif violation=='extra_slot':value['checks']['invented']=dict(check)
+    elif violation=='unknown_rule':value['checks']['feedback_002']['rule_ids']=['invented']
+    elif violation=='empty_rule_location':value['checks']['feedback_002']['rule_ids']=[]
+    elif violation=='compound_field':value['checks']['feedback_002']['draft_field']='procedure.applicability + decision_rules'
+    with pytest.raises(ValidationError):model.model_validate_json(json.dumps(value))
+
+
+def test_fixed_feedback_slots_survive_native_json_roundtrip_without_model_written_ids():
+    model=skill_feedback_audit_model(_feedback_catalog('Header.\nChange.'),('identity',))
+    value={'summary':'Review.','findings':[], 'checks':{
+        'feedback_001':{'draft_field':'description','rule_ids':[], 'resolution':'NOT_ASSESSED',
+                        'evidence_ids':[],'rationale':'Context only.'},
+        'feedback_002':{'draft_field':'procedure.decision_rules','rule_ids':['identity'],'resolution':'UNRESOLVED',
+                        'evidence_ids':[],'rationale':'A requested change remains unverified.'}}}
+    parsed=model.model_validate_json(json.dumps(value))
+    assert model.model_validate_json(parsed.model_dump_json())==parsed
+    schema=model.model_json_schema()
+    slots=next(v for k,v in schema['$defs'].items() if k=='SkillFeedbackSlots')
+    assert set(slots['required'])=={'feedback_001','feedback_002'}

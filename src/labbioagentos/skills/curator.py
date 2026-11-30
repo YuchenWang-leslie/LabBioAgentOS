@@ -18,6 +18,7 @@ from .models import (
     SkillCuratorAudit,
     SkillCuratorDraft,
     SkillFeedbackAudit,
+    skill_feedback_audit_model,
     SkillGuidanceDraft,
     SkillOutcomeReview,
     SkillOutcomeSelection,
@@ -141,13 +142,17 @@ Record resolution as RESOLVED, UNRESOLVED, DISAGREED or NOT_ASSESSED for each
 feedback check, retaining its exact draft field or stable rule_id and the
 available evidence references. An unavailable check is not a resolved correction.
 The supplied feedback_catalog contains every nonblank original feedback segment,
-with mechanical IDs rather than host interpretation. Return exactly one check
-per catalog ID, including contextual segments (NOT_ASSESSED is available), and
-no invented IDs. Read each segment fully: a numbered paragraph may contain
+with mechanical IDs rather than host interpretation. The checks object has one
+required response_slot per segment, including context (NOT_ASSESSED is available).
+Fill each fixed slot once; do not split one paragraph into extra checks or skip
+header/context slots. The host binds original IDs and quotes from these slots.
+Read each segment fully: a numbered paragraph may contain
 several requirements. Address all of them in the rationale; do not mark the
 paragraph resolved if a requested correction or preservation condition is missing.
-Use rule_ids to reference current authored rules; use the actual draft_field
-for a cleared legacy field or a whole-guide concern. Compare the rules with all
+Use the rule_ids array to name current authored rules, not prose paths. For a
+rule-specific check select draft_field=procedure.decision_rules and list all
+affected rule IDs. Select one exact field from the schema for a cleared legacy
+field, metadata or context; never concatenate field names. Compare the rules with all
 remaining legacy prose and call out contradictions. Say what valid guidance was
 preserved and what remains unverified. DISAGREED requires an evidence-based
 reason; RESOLVED records your editorial assessment, not experimental success.
@@ -679,14 +684,21 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         catalog = _feedback_catalog(feedback)
         if catalog:
             instructions += SKILL_FEEDBACK_AUDIT_INSTRUCTIONS
-            payload["feedback_catalog"] = catalog
+            payload["feedback_catalog"] = [{**item,
+                "response_slot": item["feedback_id"].replace(".", "_")} for item in catalog]
         self._observe(f"{kind}_request", payload)
         audit = await self._invoke(
             instructions,
             json.dumps(payload, ensure_ascii=False),
-            SkillFeedbackAudit if catalog else SkillCuratorAudit,
+            skill_feedback_audit_model(catalog, tuple(r.rule_id for r in draft.procedure.decision_rules))
+            if catalog else SkillCuratorAudit,
         )
         if catalog:
+            value = audit.model_dump(mode="json")
+            value["checks"] = [{**value["checks"][item["feedback_id"].replace(".", "_")],
+                "feedback_id": item["feedback_id"], "feedback_quote": item["text"]}
+                for item in catalog]
+            audit = SkillCuratorAudit.model_validate_json(json.dumps(value, ensure_ascii=False))
             quotes = {item["feedback_id"]: item["text"] for item in catalog}
             ids = [check.feedback_id for check in audit.checks]
             if len(ids) != len(quotes) or set(ids) != set(quotes):

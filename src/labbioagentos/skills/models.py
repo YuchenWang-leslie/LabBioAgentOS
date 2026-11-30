@@ -19,6 +19,7 @@ from pydantic import (
     field_validator,
     model_serializer,
     model_validator,
+    create_model,
 )
 
 from labbioagentos.artifacts import ArtifactExposureClass, ArtifactRef, ArtifactView
@@ -931,6 +932,44 @@ class SkillFeedbackAudit(SkillCuratorAudit):
     """New feedback audits require explicit responses; historical audits remain readable."""
 
     checks: tuple[SkillFeedbackCheck, ...] = Field(min_length=1, max_length=32)
+
+
+class SkillFeedbackDisposition(BaseModel):
+    """Agent reasoning for one fixed original-text slot; identity is host-bound."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    draft_field: Literal[tuple(["proposed_name", "description"] +
+                              [f"procedure.{name}" for name in SkillProcedureDraft.model_fields])]
+    rule_ids: tuple[ShortText, ...] = Field(max_length=32,
+        description="Current rule IDs addressed by this feedback. Required; use [] only for contextual or non-rule fields.")
+    resolution: Literal["RESOLVED", "UNRESOLVED", "DISAGREED", "NOT_ASSESSED"]
+    evidence_ids: tuple[ShortText, ...] = Field(default=(), max_length=16)
+    rationale: BoundedText
+
+    @model_validator(mode="after")
+    def locate_rule_checks(self):
+        if self.draft_field == "procedure.decision_rules" and not self.rule_ids:
+            raise ValueError("A rule-specific feedback disposition must name its current rules")
+        return self
+
+
+def skill_feedback_audit_model(catalog, rule_ids):
+    """Required per-segment slots prevent missing/duplicated model-written IDs."""
+    if not catalog or len(catalog) > 32:
+        raise ValueError("Feedback audit requires one through 32 original-text segments")
+    slot_names = [item["feedback_id"].replace(".", "_") for item in catalog]
+    if len(set(slot_names)) != len(slot_names):
+        raise ValueError("Feedback slot identities must be unique")
+    references = tuple[Literal[tuple(rule_ids)], ...] if rule_ids else tuple[ShortText, ...]
+    disposition = create_model("SkillFeedbackDisposition", __base__=SkillFeedbackDisposition,
+        rule_ids=(references, Field(max_length=32 if rule_ids else 0,
+            description="Name current rules affected; [] for contextual or non-rule fields only.")))
+    slots = create_model("SkillFeedbackSlots", __config__=ConfigDict(extra="forbid", frozen=True, strict=True),
+        **{name: (disposition, Field(description=f"Disposition of original segment {item['feedback_id']}"))
+           for name, item in zip(slot_names, catalog)})
+    return create_model("SkillFeedbackAudit", __base__=SkillFeedbackAudit,
+        checks=(slots, Field(description="Every original feedback segment has one required named slot.")))
 
 
 SkillCuratorDraft.model_rebuild()
