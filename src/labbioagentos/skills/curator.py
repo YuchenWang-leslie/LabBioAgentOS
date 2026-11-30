@@ -86,6 +86,13 @@ for its author. Flag redundant sections or historical checks presented as
 unconditional future work when they obscure what can be reused and what must be
 reconsidered. Do not demand brevity at the expense of a meaningful limitation.
 Final approval belongs to the human, not this review.
+Review decision_rules against their stated applicability and evidence. Identify
+source-specific values mistaken for universal constraints, unsupported scope
+widening, and conditional troubleshooting imposed on tasks without that trigger.
+Keep useful unique conditions when suggesting shorter wording. A declared
+method, column label or report assertion does not prove its actual computation.
+Use supplied producer/result evidence where available; otherwise state what
+remains unverified. A check records advisory reasoning, not scientific approval.
 """ + SOURCE_REQUEST_GUIDANCE
 
 
@@ -129,6 +136,9 @@ an explanation elsewhere does not by itself resolve a conflicting clause.
 Put unresolved misleading guidance in findings with its actual field and
 reason. Feedback is review intent, not proof of source facts, and you may
 disagree with it. These checks remain advisory; human approval is unchanged.
+Record resolution as RESOLVED, UNRESOLVED, DISAGREED or NOT_ASSESSED for each
+feedback check, retaining its exact draft field or stable rule_id and the
+available evidence references. An unavailable check is not a resolved correction.
 """
 
 
@@ -147,24 +157,33 @@ Structure the Skill as workflow guidance + per-step direction hints:
    - Which tools/methods/approaches to consider (direction, not exact code)
    - What evidence or output to produce
    - What to check before moving on
-   Keep each step to 2-4 sentences. 4-8 steps is typical.
+   Use the shortest useful workflow; do not add historical work to fill a step
+   count. Each step should support a current decision or deliverable.
 
 3. Write parameter_guidance as practical hints for key decisions the future
    Agent will face: which parameters matter, what ranges are reasonable,
    what tradeoffs to consider. State conditions, not fixed values.
 
-4. Write reusable_principles as short, memorable rules that apply beyond
-   this exact task (e.g. "always check mitochondrial fraction before
-   filtering", "cluster resolution should match expected cell-type diversity").
+4. Prefer decision_rules for actionable guidance. Give each a short stable
+   rule_id, kind, guidance, applies_when, and validation. Use PRESERVE for a
+   constraint that must remain true within its stated scope; ADAPT for a
+   decision requiring fresh current-task evidence; CONDITIONAL for work
+   triggered only by its stated evidence; EXAMPLE for a historical instance
+   that does not establish a future default. Do not invent a universal rule.
+   The validation names a check and the evidence needed, not an unearned pass.
 
-5. Write adaptation_points for decisions that MUST be made fresh each time:
-   what evidence to gather, what options exist, how to validate the choice.
+5. Legacy reusable_principles and adaptation_points remain available. With
+   decision_rules present they may be empty; do not repeat the same lesson in
+   both formats. Keep unique context only where it helps a future decision.
 
 6. Include validation_expectations (what good output looks like) and
    known_failure_modes (common pitfalls to watch for).
 
-Tags and artifact types are optional catalog information. Do not enumerate
-historical artifacts or fill out an audit. Exact parameters, tool interfaces
+Supply a few source-supported, reusable tags and the actual applicable artifact
+types so exact catalog filtering can discover this guide. These are catalog
+terms, not scientific scope or permissions. When the source does not establish
+them, leave them empty and keep the uncertainty visible; do not guess a fixed
+taxonomy or list historical artifact identifiers. Exact parameters, tool interfaces
 and artifact schema mappings are not required; choices and order belong to
 the future task and user preferences.
 Source plans can inform clearly advisory steps without proving each step ran.
@@ -208,6 +227,17 @@ scientific validity. Never invent the content of a script change from a hash.
 Use the outcome_review to address any tension between the parent's workflow,
 its adaptation guidance and its validation checks. Tie a proposed change to the
 source evidence; a run-specific mistake need not imply a defective guide.
+Preserve rule_id for an unchanged or refined rule so the researcher can inspect
+added, changed and removed guidance. A correction must repair the affected rule
+itself and retain its still-valid conditions and checks. Do not replace a useful
+invariant with a single new example or turn feedback preferences into facts.
+Use UPDATE for a durable correction within the parent's intended scope. Use
+FORK when distinct applicability conditions justify a coexisting variant and
+the parent remains useful; naming a new dataset alone does not require a fork.
+Keep a proposed improvement separate from evidence that it actually helps:
+check the repaired case, a compatible case that should retain valid judgments,
+and a changed-scope case where the old detail should no longer apply. If these
+checks were not performed, describe them as pending, never as successful results.
 """ + EVOLUTION_SCOPE_GUIDANCE
 
 
@@ -312,6 +342,11 @@ class SkillCurationChange(BaseModel):
 
 class SkillCuratorError(RuntimeError):
     """A curator failed to return the strict untrusted draft contract."""
+
+
+def _requests_refinement(audit: SkillCuratorAudit) -> bool:
+    """Advisory unresolved feedback can request the same single bounded edit pass."""
+    return bool(audit.findings) or any(check.resolution == "UNRESOLVED" for check in audit.checks)
 
 
 class SkillCuratorPort(ABC):
@@ -519,7 +554,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         )
         self._observe("curator_initial_adaptive_draft", initial)
         audit = await self._audit(review_source, initial, "curator_audit")
-        if not audit.findings:
+        if not _requests_refinement(audit):
             return self._reviewed(initial.to_curator_draft(), audit, "initial")
         try:
             revised = await self._invoke(
@@ -556,7 +591,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         )
         self._observe("curator_initial_update_draft", initial)
         audit = await self._audit(review_source, initial, "curator_audit")
-        if not audit.findings:
+        if not _requests_refinement(audit):
             return self._reviewed(initial, audit, "initial")
         try:
             revised = await self._edit(initial, SKILL_CURATOR_REVISION_INSTRUCTIONS + instructions, {
@@ -610,7 +645,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         if status_note is not None:
             notes = (status_note, *notes)
         self._observe("curator_guidance_ready_for_user_review", {"draft": revision})
-        return draft.model_copy(update={"review_notes": notes})
+        return draft.model_copy(update={"review_notes": notes, "advisory_review": audit})
 
     def _observe(self, kind, value):
         if self.boundary_observer is not None:

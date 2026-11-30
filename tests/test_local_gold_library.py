@@ -27,7 +27,8 @@ def library(tmp_path):
     close_personal_gold(service)
 
 
-def _propose(service, principal, name="Fixture notes", tags=("review",), parent=None):
+def _propose(service, principal, name="Fixture notes", tags=("review",), parent=None,
+             decision_rules=(), advisory_review=None):
     source = SkillSourceBundle(source_run_id=uuid4(), final_status=RunStatus.COMPLETED,
                                workflow_stage_path=(), trace_event_ids=(uuid4(),))
     service.store.save_source_bundle(source)
@@ -41,7 +42,8 @@ def _propose(service, principal, name="Fixture notes", tags=("review",), parent=
             parameter_guidance=("The current fixture defines the label.",),
             debug_lessons=("No external execution was involved.",),
             tags=frozenset(tags), artifact_types=frozenset({"fixture-text"}),
-        )), SkillProposalContext(scope=SkillScope.PERSONAL,
+            decision_rules=decision_rules,
+        ), advisory_review=advisory_review), SkillProposalContext(scope=SkillScope.PERSONAL,
             owner_user_id=principal.user_id, lab_id=principal.lab_id,
             parent_skill_id=parent.skill_id if parent else None,
             parent_version=parent.version if parent else None))
@@ -192,6 +194,119 @@ def test_readable_guide_omits_trace_inventory_without_changing_gold(library):
     assert str(source.trace_event_ids[0]) not in body
     assert str(gold.source_run_id) in body and "skills.sqlite" in body
     assert all(text in body for text in gold.procedure.workflow_outline)
+    assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
+
+
+def test_legacy_guide_is_readable_without_inferred_decision_rules(library):
+    root, service, principal = library
+    first = _approve(service, principal)
+    gold = _approve(service, principal, parent=first)
+    export_gold_library(service, principal)
+    body = (root / _export_dirname(gold) / "skill.md").read_text()
+    assert "No structured decision rules recorded" in body
+    assert "### Preserve" not in body and "### Conditional Guidance" not in body
+    assert body.count(gold.procedure.applicability) == 1
+    assert body.count(gold.procedure.parameter_guidance[0]) == 1
+    assert f"**UPDATE from** `{first.skill_id}` v1" in body
+    assert str(gold.source_bundle_id) in body
+    assert "Source completion alone does not establish scientific validity" in body
+
+
+def test_decision_rules_preserve_authored_kinds_conditions_and_checks(library):
+    from labbioagentos.skills.models import SkillDecisionRule
+
+    root, service, principal = library
+    kinds = ("EXAMPLE", "CONDITIONAL", "ADAPT", "PRESERVE")
+    rules = tuple(SkillDecisionRule(
+        rule_id=f"fixture-{kind.lower()}", kind=kind,
+        guidance=f"Supplied {kind} fixture guidance.",
+        applies_when=f"Only in the {kind} fixture condition.",
+        validation=f"Check the supplied {kind} fixture label.",
+    ) for kind in kinds)
+    gold = _approve(service, principal, decision_rules=rules)
+    before = service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0]
+    export_gold_library(service, principal)
+    path = root / _export_dirname(gold) / "skill.md"
+    body = path.read_text()
+    headings = ("### Preserve", "### Adapt to the Current Task", "### Conditional Guidance",
+                "### Reference Examples")
+    assert [body.index(heading) for heading in headings] == sorted(body.index(h) for h in headings)
+    for rule in rules:
+        assert body.count(f"#### `{rule.rule_id}`") == 1
+        assert body.count(rule.guidance) == 1
+        assert f"**Applies when:** {rule.applies_when}" in body
+        assert f"**Validation:** {rule.validation}" in body
+    assert "No structured decision rules recorded" not in body
+    export_gold_library(service, principal)
+    assert path.read_text() == body
+    assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
+
+
+def test_renderer_escapes_table_metadata_and_keeps_multiline_guidance(library):
+    from labbioagentos.local_gold_library import _markdown
+
+    _, service, principal = library
+    gold = _approve(service, principal)
+    procedure = gold.procedure.model_copy(update={
+        "execution_guidance": ("Read the fixture.\nKeep the continuation with this item.",),
+    })
+    rendered = _markdown(gold.model_copy(update={
+        "approved_by": "Reviewer | label\nAdditional metadata", "procedure": procedure,
+    })).decode()
+    assert "| Approved by | Reviewer \\| label<br>Additional metadata |" in rendered
+    assert "- Read the fixture.\n  Keep the continuation with this item." in rendered
+    assert sum(line.startswith("| Approved by |") for line in rendered.splitlines()) == 1
+
+
+def test_empty_decision_rules_keep_historical_content_hash(library):
+    from labbioagentos.local_gold_library import _content_hash
+
+    _, service, principal = library
+    gold = _approve(service, principal)
+    historical = gold.model_dump(mode="json")
+    historical.pop("evolution_kind")
+    historical["procedure"].pop("decision_rules", None)
+    for field in ("tags", "artifact_types"):
+        historical["procedure"][field] = sorted(historical["procedure"][field])
+    expected = hashlib.sha256(json.dumps(
+        historical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    assert _content_hash(gold) == expected
+
+
+def test_export_uses_only_exact_originating_proposal_advisory_review(library):
+    from labbioagentos.skills.models import (
+        SkillCuratorAudit, SkillCuratorAuditCategory, SkillCuratorAuditFinding,
+        SkillCuratorEvidenceCheck,
+    )
+
+    root, service, principal = library
+    review = SkillCuratorAudit(
+        summary="Synthetic review: fixture correspondence remains unassessed.",
+        findings=(SkillCuratorAuditFinding(
+            category=SkillCuratorAuditCategory.UNSUPPORTED_BY_SOURCE,
+            draft_field="procedure.workflow_outline", statement="Synthetic correspondence concern.",
+            rationale="Only a fixture is available.\nNo source execution was assessed.",
+        ),),
+        checks=(SkillCuratorEvidenceCheck(
+            draft_field="procedure.workflow_outline", evidence_ids=("fixture-evidence-1",),
+            rationale="Fixture rationale | with a continuation.\nNo scientific task occurred.",
+            resolution="NOT_ASSESSED",
+        ),),
+    )
+    reviewed = _approve(service, principal, advisory_review=review)
+    other = _approve(service, principal)
+    before = service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0]
+    export_gold_library(service, principal)
+    body = (root / _export_dirname(reviewed) / "skill.md").read_text()
+    other_body = (root / _export_dirname(other) / "skill.md").read_text()
+    assert review.summary in body and review.summary not in other_body
+    assert "Agent-authored advice for human review; this is not scientific certification." in body
+    assert "Synthetic correspondence concern." in body
+    assert "**Rationale:** Only a fixture is available.\n  No source execution was assessed." in body
+    assert "| procedure.workflow\\_outline | NOT\\_ASSESSED | fixture-evidence-1 |" in body
+    assert "Fixture rationale \\| with a continuation.<br>No scientific task occurred." in body
+    assert "## Advisory Review" not in other_body
     assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
 
 

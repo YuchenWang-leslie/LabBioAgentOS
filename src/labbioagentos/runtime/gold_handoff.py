@@ -60,7 +60,7 @@ def gold_context_for_stage(stage_input, service, principal, workspace) -> tuple[
             retained = {
                 'authority', 'skill_id', 'version', 'name', 'description', 'authorization_id',
                 'source_run_id', 'parent_skill_id', 'parent_version', 'applicability',
-                'workflow_outline', 'limitations', 'adaptation_points', 'truncated_fields',
+                'workflow_outline', 'limitations', 'adaptation_points', 'decision_rules', 'truncated_fields',
             }
             guidance = {key: value for key, value in guidance.items() if key in retained}
             projection = {

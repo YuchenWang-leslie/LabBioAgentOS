@@ -138,17 +138,19 @@ def gold_export(settings) -> dict:
 
 def gold_review_comparison(service, proposal, principal) -> dict | None:
     """Compare the pending text with the exact draft or approved version it derives from."""
-    from .local_gold import review_personal_gold
+    from .local_gold import gold_parent_version_status, review_personal_gold
     from .skills import SkillProcedureDraft
 
     if proposal.revises_proposal_id is not None:
         previous = review_personal_gold(service, proposal.revises_proposal_id, principal)
         reference = {"proposal_id": str(previous.proposal_id)}
+        reference_kind = "PREVIOUS_DRAFT"
         previous_name = previous.proposed_name
     elif proposal.parent_skill_id is not None:
         previous = service.get_gold(proposal.parent_skill_id, proposal.parent_version,
                                     principal=principal)
         reference = {"skill_id": str(previous.skill_id), "skill_version": previous.version}
+        reference_kind = "APPROVED_PARENT"
         previous_name = previous.name
     else:
         return None
@@ -157,10 +159,42 @@ def gold_review_comparison(service, proposal, principal) -> dict | None:
     after = proposal.procedure.model_dump(mode="json", include=fields)
     before.update(name=previous_name, description=previous.description)
     after.update(name=proposal.proposed_name, description=proposal.description)
-    return {**reference, "fields": {
+    changes = {
         key: {"before": before[key], "after": value}
         for key, value in after.items() if value != before[key]
-    }}
+    }
+    removed = sorted(key for key in changes if before[key] and not after[key])
+    result = {
+        **reference, "reference_kind": reference_kind, "fields": changes,
+        "sections": {
+            "preserved": sorted(key for key in after if key not in changes),
+            "changed": sorted(key for key in changes if key not in removed),
+            "removed": removed,
+        },
+        "evolution": {
+            "kind": proposal.evolution_kind,
+            "parent_skill_id": str(proposal.parent_skill_id) if proposal.parent_skill_id else None,
+            "parent_version": proposal.parent_version,
+            "source_usage_record_id": (str(proposal.source_usage_record_id)
+                                       if proposal.source_usage_record_id else None),
+        },
+        "parent_status": (gold_parent_version_status(
+            service, proposal.parent_skill_id, proposal.parent_version, principal,
+        ) if proposal.parent_skill_id is not None else None),
+    }
+    if "decision_rules" in after:
+        old_rules = {rule["rule_id"]: rule for rule in before["decision_rules"]}
+        new_rules = {rule["rule_id"]: rule for rule in after["decision_rules"]}
+        result["decision_rules"] = {
+            "added": {key: new_rules[key] for key in sorted(new_rules.keys() - old_rules.keys())},
+            "changed": {key: {"before": old_rules[key], "after": new_rules[key]}
+                        for key in sorted(new_rules.keys() & old_rules.keys())
+                        if old_rules[key] != new_rules[key]},
+            "removed": {key: old_rules[key] for key in sorted(old_rules.keys() - new_rules.keys())},
+            "preserved": {key: new_rules[key] for key in sorted(new_rules.keys() & old_rules.keys())
+                          if old_rules[key] == new_rules[key]},
+        }
+    return result
 
 
 def configured_curator(application):

@@ -190,6 +190,7 @@ class GoldSkillService:
             proposed_name=draft.proposed_name,
             description=draft.description,
             review_notes=draft.review_notes,
+            advisory_review=draft.advisory_review,
             **context.model_dump(),
             procedure=SkillProcedure(
                 **draft.procedure.model_dump(),

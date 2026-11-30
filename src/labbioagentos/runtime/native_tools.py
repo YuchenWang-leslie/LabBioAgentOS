@@ -416,6 +416,7 @@ SkillSectionWire = Literal[
     "limitations",
     "reusable_principles",
     "adaptation_points",
+    "decision_rules",
 ]
 
 

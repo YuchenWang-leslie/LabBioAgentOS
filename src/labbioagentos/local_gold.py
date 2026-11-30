@@ -128,6 +128,31 @@ def decide_personal_gold(service, proposal_id, gate_id, approved, principal):
     )
 
 
+def gold_parent_version_status(service, skill_id, version, principal):
+    """Verify the exact approved parent and current version without changing lineage."""
+    parent = service.get_gold(skill_id, version, principal=principal)
+    versions = service.store.lineage(parent.skill_id)
+    latest = service.get_gold(parent.skill_id, max(item.version for item in versions),
+                              principal=principal)
+    stale = parent.version != latest.version
+    return {
+        "skill_id": str(parent.skill_id), "parent_version": parent.version,
+        "latest_version": latest.version, "stale": stale, "update_allowed": not stale,
+    }
+
+
+def _require_current_update_parent(service, parent, kind, principal):
+    if parent is None or kind != "UPDATE":
+        return
+    status = gold_parent_version_status(service, parent.skill_id, parent.version, principal)
+    if status["stale"]:
+        raise SkillStoreError(
+            f"Cannot curate UPDATE from stale parent {parent.skill_id} v{parent.version}; "
+            f"latest approved version is v{status['latest_version']}. "
+            "Review the latest version or explicitly request FORK from this exact parent."
+        )
+
+
 async def propose_from_run(application, handle, principal, workspace,
                            curator: SkillCuratorPort):
     """Ask an injected Agent curator to summarize safe successful-run evidence."""
@@ -171,6 +196,7 @@ async def propose_from_completed_run(application, run_id, principal, workspace,
     parent, use = (service.authorized_adaptation(from_usage, run_id=run_id, project_id=workspace.project_id,
                                                 principal=principal) if from_usage is not None else (None, None))
     context = _proposal_context(principal, parent, from_usage, (evolution or "update").upper(), feedback)
+    _require_current_update_parent(service, parent, context.evolution_kind, principal)
     bundle = _curation_bundle(application, run_id, principal, workspace, record)
     if parent is not None:
         review = await curator.assess_outcome(service.create_curation_view(bundle.bundle_id))
@@ -231,6 +257,7 @@ async def propose_evolution_from_usage(application, run_id, principal, workspace
     ))
     if recommendation.action == "KEEP":
         return recommendation, None
+    _require_current_update_parent(service, parent, recommendation.action, principal)
     context = _proposal_context(principal, parent, from_usage, recommendation.action, feedback)
     context = context.model_copy(update={"outcome_review": recommendation.outcome_review})
     change = SkillCurationChange.model_validate({
@@ -288,6 +315,7 @@ async def revise_personal_gold(application, run_id, principal, workspace, curato
                                                     project_id=workspace.project_id, principal=principal)
         if (parent.skill_id, parent.version) != (previous.parent_skill_id, previous.parent_version):
             raise SkillStoreError("Gold revision usage does not match its candidate's parent")
+        _require_current_update_parent(service, parent, previous.evolution_kind, principal)
     context = SkillProposalContext(
         scope=previous.scope, owner_user_id=previous.owner_user_id, project_id=previous.project_id,
         lab_id=previous.lab_id, parent_skill_id=previous.parent_skill_id,

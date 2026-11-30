@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -93,6 +94,9 @@ def _content_hash(skill) -> str:
     # UPDATE is the implicit value in pre-fork stores and their export receipts.
     if value["evolution_kind"] == "UPDATE":
         del value["evolution_kind"]
+    # Optional structured guidance must not change historical content identities.
+    if not value["procedure"].get("decision_rules"):
+        value["procedure"].pop("decision_rules", None)
     for field in ("tags", "artifact_types"):
         value["procedure"][field] = sorted(value["procedure"][field])
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -100,10 +104,16 @@ def _content_hash(skill) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _section(title, values) -> str:
-    if not values:
-        return ""
-    return f"\n## {title}\n\n" + "\n\n".join(values) + "\n"
+def _metadata(value) -> str:
+    """Keep metadata literal and on one Markdown table row."""
+    escaped = html.escape(str(value), quote=False).replace("\\", "\\\\")
+    for character in ("`", "*", "_", "[", "]", "|"):
+        escaped = escaped.replace(character, "\\" + character)
+    return escaped.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+
+
+def _list_items(values) -> str:
+    return "\n".join("- " + value.replace("\n", "\n  ") for value in values) + "\n\n"
 
 
 def _parent_reference(skill) -> str:
@@ -112,40 +122,72 @@ def _parent_reference(skill) -> str:
     return f"**{skill.evolution_kind} from** `{skill.parent_skill_id}` v{skill.parent_version}\n\n"
 
 
-def _markdown(skill) -> bytes:
+def _decision_rules(procedure) -> str:
+    rules = getattr(procedure, "decision_rules", ())
+    if not rules:
+        return ("## Decision Rules\n\n"
+                "_No structured decision rules recorded. The guidance below has not been "
+                "automatically classified as preserve, adapt, conditional, or example._\n\n")
+    text = "## Decision Rules\n\n"
+    titles = (("PRESERVE", "Preserve"), ("ADAPT", "Adapt to the Current Task"),
+              ("CONDITIONAL", "Conditional Guidance"), ("EXAMPLE", "Reference Examples"))
+    for kind, title in titles:
+        selected = [rule for rule in rules if rule.kind == kind]
+        if not selected:
+            continue
+        text += f"### {title}\n\n"
+        for rule in selected:
+            text += (f"#### `{rule.rule_id}`\n\n{rule.guidance}\n\n"
+                     f"**Applies when:** {rule.applies_when}\n\n"
+                     f"**Validation:** {rule.validation}\n\n")
+    return text
+
+
+def _advisory_review(review) -> str:
+    if review is None:
+        return ""
+    text = ("## Advisory Review\n\n"
+            "Agent-authored advice for human review; this is not scientific certification.\n\n"
+            f"{review.summary}\n\n")
+    if review.findings:
+        text += "### Recorded Findings\n\n"
+        for finding in review.findings:
+            category = getattr(finding.category, "value", finding.category)
+            statement = finding.statement.replace("\n", "\n  ")
+            rationale = finding.rationale.replace("\n", "\n  ")
+            text += (f"- **{_metadata(category)} · {_metadata(finding.draft_field)}:** "
+                     f"{statement}\n  **Rationale:** {rationale}\n\n")
+    if review.checks:
+        text += "### Recorded Evidence Checks\n\n"
+        text += "| Field | Resolution | Evidence IDs | Rationale |\n|---|---|---|---|\n"
+        for check in review.checks:
+            resolution = getattr(check, "resolution", "NOT_ASSESSED")
+            values = (check.draft_field, resolution, ", ".join(check.evidence_ids) or "None recorded",
+                      check.rationale)
+            text += "| " + " | ".join(_metadata(value) for value in values) + " |\n"
+        text += "\n"
+    return text
+
+
+def _markdown(skill, *, advisory_review=None) -> bytes:
     procedure = skill.procedure
     short_id = str(skill.skill_id)[:8]
 
     text = (
         f"# {skill.name}\n\n"
-        f"> **WF+Skills Gold** | v{skill.version} | `{short_id}`\n"
-        f"> SQLite is the sole authority; this file is a read-only derived view.\n\n"
+        f"> **WF+Skills Gold** · v{skill.version} · `{short_id}` · {skill.scope.value}\n"
+        "> Read-only derived view; SQLite is authoritative.\n\n"
         f"{skill.description}\n\n"
     )
-
-    text += (
-        "| Field | Value |\n|---|---|\n"
-        f"| Skill ID | `{skill.skill_id}` |\n"
-        f"| Version | {skill.version} |\n"
-        f"| Owner | {skill.owner_user_id} |\n"
-        f"| Scope | {skill.scope.value} |\n"
-        f"| Approved by | {skill.approved_by} |\n"
-        f"| Approved at | {skill.approved_at.isoformat()} |\n"
-        f"| Content SHA256 | `{_content_hash(skill)[:16]}...` |\n\n"
-    )
-
-    # Preserve older guides without an adaptation receipt byte-for-byte.
-    if skill.evolution_kind == "FORK" or skill.source_usage_record_id is not None:
-        text += _parent_reference(skill)
-    if skill.source_usage_record_id is not None:
-        text += f"**Source usage record:** `{skill.source_usage_record_id}`\n\n"
+    text += _parent_reference(skill)
 
     if procedure.tags:
-        text += "**Tags:** " + " · ".join(f"`{t}`" for t in sorted(procedure.tags)) + "\n\n"
+        text += "**Tags:** " + " · ".join(_metadata(t) for t in sorted(procedure.tags)) + "\n\n"
     if procedure.artifact_types:
-        text += "**Artifact types:** " + " · ".join(f"`{t}`" for t in sorted(procedure.artifact_types)) + "\n\n"
+        text += "**Artifact types:** " + " · ".join(_metadata(t) for t in sorted(procedure.artifact_types)) + "\n\n"
 
     text += f"## When to Use\n\n{procedure.applicability}\n\n"
+    text += _decision_rules(procedure)
 
     text += "## Workflow Guide\n\n"
     if procedure.workflow_outline:
@@ -155,51 +197,35 @@ def _markdown(skill) -> bytes:
         text += "_No workflow outline recorded._\n\n"
 
     hint_sections = [
-        ("Execution Guidance", procedure.execution_guidance,
-         "How to approach execution at each stage"),
-        ("Parameter Guidance", procedure.parameter_guidance,
-         "What to consider when choosing parameters"),
-        ("Collaboration Guidance", procedure.agent_collaboration_guidance,
-         "How agents should collaborate"),
+        ("Execution Guidance", procedure.execution_guidance),
+        ("Parameter Guidance", procedure.parameter_guidance),
+        ("Collaboration Guidance", procedure.agent_collaboration_guidance),
     ]
-    hints = [(title, items, desc) for title, items, desc in hint_sections if items]
+    hints = [(title, items) for title, items in hint_sections if items]
     if hints:
-        text += "## Step-by-Step Direction Hints\n\n"
-        for title, items, desc in hints:
-            text += f"### {title}\n\n_{desc}_\n\n"
-            for item in items:
-                text += f"- {item}\n"
-            text += "\n"
+        text += "## Recorded Direction Hints\n\n"
+        for title, items in hints:
+            text += f"### {title}\n\n" + _list_items(items)
 
     if procedure.reusable_principles:
         text += "## Reusable Principles\n\n"
-        for principle in procedure.reusable_principles:
-            text += f"- {principle}\n"
-        text += "\n"
+        text += _list_items(procedure.reusable_principles)
 
     if procedure.validation_expectations:
         text += "## Validation Expectations\n\n"
-        for item in procedure.validation_expectations:
-            text += f"- {item}\n"
-        text += "\n"
+        text += _list_items(procedure.validation_expectations)
 
     if procedure.known_failure_modes:
         text += "## Known Failure Modes\n\n"
-        for item in procedure.known_failure_modes:
-            text += f"- {item}\n"
-        text += "\n"
+        text += _list_items(procedure.known_failure_modes)
 
     if procedure.debug_lessons:
         text += "## Debug Lessons\n\n"
-        for item in procedure.debug_lessons:
-            text += f"- {item}\n"
-        text += "\n"
+        text += _list_items(procedure.debug_lessons)
 
     if procedure.known_limitations:
         text += "## Known Limitations\n\n"
-        for item in procedure.known_limitations:
-            text += f"- {item}\n"
-        text += "\n"
+        text += _list_items(procedure.known_limitations)
 
     if procedure.adaptation_points:
         text += "## Adaptation Points\n\n"
@@ -208,19 +234,13 @@ def _markdown(skill) -> bytes:
             text += f"### Decision {index}\n\n**{point.decision}**\n\n"
             if point.evidence_requirements:
                 text += "**Required evidence:**\n"
-                for req in point.evidence_requirements:
-                    text += f"- {req}\n"
-                text += "\n"
+                text += _list_items(point.evidence_requirements)
             if point.selection_considerations:
                 text += "**Selection considerations:**\n"
-                for cons in point.selection_considerations:
-                    text += f"- {cons}\n"
-                text += "\n"
+                text += _list_items(point.selection_considerations)
             if point.revalidation_requirements:
                 text += "**Revalidation after choice:**\n"
-                for req in point.revalidation_requirements:
-                    text += f"- {req}\n"
-                text += "\n"
+                text += _list_items(point.revalidation_requirements)
 
     if procedure.input_contract_ids or procedure.output_contract_ids:
         text += "## Contracts\n\n"
@@ -229,8 +249,22 @@ def _markdown(skill) -> bytes:
         if procedure.output_contract_ids:
             text += "**Output:** " + ", ".join(f"`{c}`" for c in procedure.output_contract_ids) + "\n\n"
 
-    text += "---\n\n"
-    text += f"*Source run: `{skill.source_run_id}` | Full provenance in skills.sqlite*\n"
+    text += _advisory_review(advisory_review)
+    text += "## Evidence and Version\n\n"
+    text += ("Approval records acceptance of this Skill version. Source completion alone "
+             "does not establish scientific validity; apply the recorded checks to the current task.\n\n")
+    fields = [
+        ("Skill ID", skill.skill_id), ("Version", skill.version),
+        ("Owner", skill.owner_user_id or "—"), ("Scope", skill.scope.value),
+        ("Approved by", skill.approved_by), ("Approved at", skill.approved_at.isoformat()),
+        ("Source run", skill.source_run_id), ("Source bundle", skill.source_bundle_id),
+    ]
+    if skill.source_usage_record_id is not None:
+        fields.append(("Source usage record", skill.source_usage_record_id))
+    fields.append(("Content SHA256", _content_hash(skill)))
+    text += "| Field | Value |\n|---|---|\n"
+    text += "".join(f"| {label} | {_metadata(value)} |\n" for label, value in fields)
+    text += "\nFull provenance and original approved content remain in `skills.sqlite`.\n"
 
     return text.encode("utf-8")
 
@@ -288,11 +322,13 @@ def export_gold_library(service, principal) -> dict:
     root = store.path.parent
     _directory(root)
     with store._lock:
-        skills = _owned_skills(service, principal)
+        skills = sorted(_owned_skills(service, principal),
+                        key=lambda skill: (skill.name.casefold(), str(skill.skill_id), skill.version))
         snapshot = store._load()._snapshot()
         if any(item.lab_id != principal.lab_id for item in (*snapshot.gold, *snapshot.proposals)):
             raise AuthorizationDenied("Gold export requires the library's exact lab")
         rendered = {}
+        proposals = {proposal.proposal_id: proposal for proposal in snapshot.proposals}
         index = (
             "# Gold Skills\n\n"
             "Generated catalog of approved Agent-authored versions. "
@@ -306,7 +342,10 @@ def export_gold_library(service, principal) -> dict:
         for skill in skills:
             dirname = _export_dirname(skill)
             relative = f"{dirname}/skill.md"
-            rendered[relative] = _markdown(skill)
+            proposal = proposals.get(skill.source_proposal_id)
+            review = getattr(proposal, "advisory_review", None)
+            rendered[relative] = (_markdown(skill, advisory_review=review)
+                                  if review is not None else _markdown(skill))
             short_id = str(skill.skill_id)[:8]
             tags_str = ", ".join(sorted(skill.procedure.tags)) if skill.procedure.tags else "(none)"
             index += (
@@ -314,7 +353,7 @@ def export_gold_library(service, principal) -> dict:
                 f"**v{skill.version}** · `{short_id}` · [{dirname}/skill.md]({relative})\n\n"
                 f"{skill.description}\n\n"
                 f"{_parent_reference(skill)}"
-                f"**Tags:** {tags_str}\n\n"
+                f"**Tags:** {_metadata(tags_str)}\n\n"
                 f"**When to use:** {skill.procedure.applicability}\n\n"
             )
         index_body = index.encode("utf-8")

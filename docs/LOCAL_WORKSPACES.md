@@ -77,6 +77,8 @@ labbio decide --run-dir /path/to/run \
 
 ## 个人 Gold
 
+编写结构、评审反馈、升级与分支操作见 [Gold Skill 操作规范](GOLD_SKILL_OPERATIONS.md)。
+
 Gold Skill 是成功运行后由 Agent 提议、经审查并由用户批准的程序性上下文，不是
 可执行流水线或科学证据。运行时 Agent 决定是否检索以及 REUSE、ADAPT、REFERENCE
 或不使用；框架不按关键词自动选择。

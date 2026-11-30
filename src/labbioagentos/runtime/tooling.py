@@ -88,6 +88,7 @@ from labbioagentos.memory import (
 from labbioagentos.skills import (
     GoldSkillService,
     SkillAdaptationPoint,
+    SkillDecisionRule,
     SkillApprovalRequiredError,
     SkillDecisionError,
     SkillNotFoundError,
@@ -152,7 +153,7 @@ from .capability_catalog import (
 SkillSection = Literal[
     "workflow_outline", "collaboration_guidance", "execution_guidance", "parameter_guidance",
     "known_failure_modes", "debug_lessons", "validation_expectations", "limitations",
-    "reusable_principles", "adaptation_points",
+    "reusable_principles", "adaptation_points", "decision_rules",
 ]
 SKILL_SECTION_FIELDS = {
     "workflow_outline": "workflow_outline", "collaboration_guidance": "agent_collaboration_guidance",
@@ -160,6 +161,7 @@ SKILL_SECTION_FIELDS = {
     "known_failure_modes": "known_failure_modes", "debug_lessons": "debug_lessons",
     "validation_expectations": "validation_expectations", "limitations": "known_limitations",
     "reusable_principles": "reusable_principles", "adaptation_points": "adaptation_points",
+    "decision_rules": "decision_rules",
 }
 _SAFE_ARTIFACT_QUERY_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 
@@ -417,6 +419,7 @@ class SkillCandidatePage(BaseModel):
     effective_limit: int = Field(ge=1, le=50)
     next_offset: int | None = Field(default=None, ge=0)
     truncated: bool
+    filter_diagnostics: dict[str, JsonValue] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_page_completeness(self) -> "SkillCandidatePage":
@@ -447,6 +450,7 @@ class SkillDetailView(SkillCandidateView):
     limitations: tuple[StrictStr, ...] = ()
     reusable_principles: tuple[StrictStr, ...] = ()
     adaptation_points: tuple[SkillAdaptationPoint, ...] = ()
+    decision_rules: tuple[SkillDecisionRule, ...] = ()
 
 
 class MemoryCandidateView(BaseModel):
@@ -2840,6 +2844,20 @@ class LabBioRuntimeToolSet:
             effective_limit=limit,
             next_offset=next_offset if truncated else None,
             truncated=truncated,
+            filter_diagnostics=({
+                "exact_filters_applied": True,
+                "visible_latest_before_filters": len(latest_by_skill),
+                "missing_requested_metadata": sum(
+                    bool((tags and not skill.procedure.tags)
+                         or (artifact_types and not skill.procedure.artifact_types))
+                    for skill in latest_by_skill.values()
+                ),
+                "guidance": (
+                    "No exact metadata match. This does not establish that visible Skills are irrelevant. "
+                    "When exact tags or artifact types are unknown, explicitly browse with empty filters "
+                    "and assess the candidate metadata. No Skill was selected or authorized."
+                ),
+            } if not active and (tags or artifact_types) else {}),
         )
 
     def _skill_view(self, authorization_id: UUID):
@@ -2908,6 +2926,7 @@ class LabBioRuntimeToolSet:
             "limitations": (procedure.known_limitations, 16),
             "reusable_principles": (procedure.reusable_principles, 16),
             "adaptation_points": (procedure.adaptation_points, 16),
+            "decision_rules": (procedure.decision_rules, 16),
         }
         candidate = LabBioRuntimeToolSet._skill_candidate(skill).model_dump()
         partial = [name for name, (values, limit) in fields.items() if len(values) > limit]
@@ -2927,7 +2946,7 @@ class LabBioRuntimeToolSet:
         def encoded_size(value):
             return len(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                   separators=(",", ":")).encode("utf-8"))
-        while encoded_size(data) > 64_000:
+        while encoded_size(data) > 40_000:
             name = max((name for name, value in data.items()
                         if isinstance(value, list) and value and name != "truncated_fields"),
                        key=lambda name: encoded_size(data[name]))

@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .models import BoundedText, ShortText, SkillAdaptationPoint, SkillCuratorDraft
+from .models import BoundedText, ShortText, SkillAdaptationPoint, SkillCuratorDraft, SkillDecisionRule
 
 
 class _Edit(BaseModel):
@@ -49,6 +49,11 @@ class _CatalogEdit(_Edit):
     value: frozenset[ShortText] = Field(max_length=100)
 
 
+class _DecisionRulesEdit(_Edit):
+    field: Literal["decision_rules"]
+    value: tuple[SkillDecisionRule, ...] = Field(max_length=32)
+
+
 class _ContractsEdit(_Edit):
     field: Literal["input_contract_ids", "output_contract_ids"]
     value: tuple[ShortText, ...] = Field(max_length=100)
@@ -58,7 +63,7 @@ class SkillUpdatePatch(_Edit):
     """Only named fields change. Empty collections explicitly clear those sections."""
 
     edits: tuple[_NameEdit | _TextEdit | _StepsEdit | _ListEdit | _PrinciplesEdit |
-                 _AdaptationEdit | _CatalogEdit | _ContractsEdit, ...]
+                 _AdaptationEdit | _CatalogEdit | _ContractsEdit | _DecisionRulesEdit, ...]
 
     @model_validator(mode="after")
     def unique_fields(self):

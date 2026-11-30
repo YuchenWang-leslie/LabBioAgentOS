@@ -17,6 +17,7 @@ from pydantic import (
     StrictStr,
     StringConstraints,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -97,6 +98,10 @@ class SkillCuratorAuditCategory(StrEnum):
     RAW_CONTENT_ACCESS = "RAW_CONTENT_ACCESS"
     HIDDEN_FALLBACK = "HIDDEN_FALLBACK"
     OVERSTATED_FAILURE_CAUSE = "OVERSTATED_FAILURE_CAUSE"
+    MISSING_APPLICABILITY_CONDITION = "MISSING_APPLICABILITY_CONDITION"
+    REDUNDANT_OR_IRRELEVANT_GUIDANCE = "REDUNDANT_OR_IRRELEVANT_GUIDANCE"
+    UNSUPPORTED_REVISION = "UNSUPPORTED_REVISION"
+    CATALOG_METADATA_GAP = "CATALOG_METADATA_GAP"
 
 
 class SkillUsageOutcome(StrEnum):
@@ -606,6 +611,23 @@ class SkillAdaptationPoint(BaseModel):
     modifiable: Literal[True] = True
 
 
+class SkillDecisionRule(BaseModel):
+    """Agent-authored conditional guidance; its kind is not a host scientific verdict."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    rule_id: StrictStr = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+    kind: Literal["PRESERVE", "ADAPT", "CONDITIONAL", "EXAMPLE"]
+    guidance: BoundedText
+    applies_when: BoundedText
+    validation: BoundedText
+
+
+def _require_unique_rule_ids(rules) -> None:
+    if len({rule.rule_id for rule in rules}) != len(rules):
+        raise ValueError("Decision rule IDs must be unique within a Skill")
+
+
 class SkillProcedureDraft(BaseModel):
     """Untrusted curator-authored procedure content without evidence authority."""
 
@@ -675,6 +697,15 @@ class SkillProcedureDraft(BaseModel):
         default_factory=tuple,
         max_length=32,
     )
+    decision_rules: tuple[SkillDecisionRule, ...] = Field(
+        default=(), max_length=32,
+        description="Optional stable-ID rules separating preservation, adaptation, conditional work and examples.",
+    )
+
+    @model_validator(mode="after")
+    def unique_decision_rules(self) -> "SkillProcedureDraft":
+        _require_unique_rule_ids(self.decision_rules)
+        return self
 
 
 class SkillProcedure(SkillProcedureDraft):
@@ -696,6 +727,7 @@ class SkillCuratorDraft(BaseModel):
     description: BoundedText
     procedure: SkillProcedureDraft
     review_notes: tuple[BoundedText, ...] = Field(default=(), max_length=129)
+    advisory_review: SkillCuratorAudit | None = None
 
     @model_validator(mode="after")
     def reject_explicit_unsafe_text(self) -> "SkillCuratorDraft":
@@ -762,9 +794,9 @@ class SkillAdaptiveProcedureDraft(BaseModel):
             "defaults; identify what current evidence would justify adaptation."
         ),
     )
-    reusable_principles: tuple[BoundedText, ...] = Field(min_length=1, max_length=32)
+    reusable_principles: tuple[BoundedText, ...] = Field(default=(), max_length=32)
     adaptation_points: tuple[SkillAdaptationPoint, ...] = Field(
-        min_length=1,
+        default=(),
         max_length=32,
     )
     validation_expectations: tuple[BoundedText, ...] = Field(
@@ -778,6 +810,14 @@ class SkillAdaptiveProcedureDraft(BaseModel):
         default_factory=frozenset,
         max_length=32,
     )
+    decision_rules: tuple[SkillDecisionRule, ...] = Field(default=(), max_length=32)
+
+    @model_validator(mode="after")
+    def explicit_transfer_guidance(self) -> "SkillAdaptiveProcedureDraft":
+        _require_unique_rule_ids(self.decision_rules)
+        if not self.decision_rules and not (self.reusable_principles and self.adaptation_points):
+            raise ValueError("Provide structured decision rules or both legacy principles and adaptation points")
+        return self
 
 
 class SkillAdaptiveCuratorDraft(BaseModel):
@@ -817,6 +857,7 @@ class SkillAdaptiveCuratorDraft(BaseModel):
                 artifact_types=procedure.artifact_types,
                 reusable_principles=procedure.reusable_principles,
                 adaptation_points=procedure.adaptation_points,
+                decision_rules=procedure.decision_rules,
             ),
         )
 
@@ -842,6 +883,14 @@ class SkillCuratorEvidenceCheck(BaseModel):
         max_length=16, description="IDs from the supplied evidence catalog; empty if unsupported."
     )
     rationale: BoundedText
+    resolution: Literal["RESOLVED", "UNRESOLVED", "DISAGREED", "NOT_ASSESSED"] = "NOT_ASSESSED"
+
+    @model_serializer(mode="wrap")
+    def omit_unassessed_resolution(self, handler):
+        result = handler(self)
+        if self.resolution == "NOT_ASSESSED":
+            result.pop("resolution", None)
+        return result
 
 
 class SkillCuratorAudit(BaseModel):
@@ -862,6 +911,9 @@ class SkillCuratorAudit(BaseModel):
             self.model_dump(mode="python"), label="Skill curator audit"
         )
         return self
+
+
+SkillCuratorDraft.model_rebuild()
 
 
 class _SkillProposalLineage(BaseModel):
@@ -916,6 +968,7 @@ class SkillProposal(_SkillProposalLineage):
     description: BoundedText
     procedure: SkillProcedure
     review_notes: tuple[BoundedText, ...] = Field(default=(), max_length=129)
+    advisory_review: SkillCuratorAudit | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @field_validator("created_at")
