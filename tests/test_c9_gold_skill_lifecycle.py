@@ -1301,7 +1301,13 @@ async def test_r1_r7_catalog_schema_visibility_and_exact_structural_filters(tmp_
     unknown = await toolset.skill_search(required_tags=["unknown-exact-tag"])
     assert tagged["data"]["returned_count"] == 1
     assert typed["data"]["returned_count"] == 1
-    assert unknown["data"] == {
+    diagnostics = unknown["data"]["filter_diagnostics"]
+    assert diagnostics["exact_filters_applied"] is True
+    assert diagnostics["visible_latest_before_filters"] == 1  # Foreign entries stay invisible.
+    assert diagnostics["missing_requested_metadata"] == 0  # Existing tags simply did not match.
+    assert "No Skill was selected or authorized" in diagnostics["guidance"]
+    assert {key: value for key, value in unknown["data"].items()
+            if key != "filter_diagnostics"} == {
         "authority": "MODEL_CONTEXT",
         "items": [],
         "returned_count": 0,
