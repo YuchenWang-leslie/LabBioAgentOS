@@ -189,3 +189,45 @@ def test_fixed_feedback_slots_survive_native_json_roundtrip_without_model_writte
     schema=model.model_json_schema()
     slots=next(v for k,v in schema['$defs'].items() if k=='SkillFeedbackSlots')
     assert set(slots['required'])=={'feedback_001','feedback_002'}
+
+
+def test_optional_refinement_budget_failure_retains_the_actual_audited_draft_pending(source):
+    from labbioagentos.kernel.errors import BudgetExceededError
+    class BudgetInvoker(MappedInvoker):
+        async def invoke(self, **kwargs):
+            if issubclass(kwargs['response_model'], SkillUpdatePatch) and self.audit_count:
+                raise BudgetExceededError(dimension='tokens',limit=65536,consumed=46586,requested=47854)
+            return await super().invoke(**kwargs)
+    async def run():
+        first=await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        invoker=BudgetInvoker(refine=True)
+        revised=await local_gold.revise_personal_gold(*source,
+            TypedAuditedAdaptiveSkillCurator(invoker),proposal_id=first.proposal_id,
+            feedback='Keep valid identity alignment.')
+        assert revised.procedure.decision_rules[0].rule_id=='identity'
+        assert revised.advisory_review.checks[0].resolution=='UNRESOLVED'
+        assert 'budget' in revised.review_notes[0]
+        assert invoker.audit_count==1
+        assert source[0].configuration.skill_service.pending_proposal(revised.proposal_id)==revised
+    asyncio.run(run())
+
+
+def test_current_operational_audit_and_edit_context_exclude_stale_review_annotations(source):
+    class CapturingInvoker(MappedInvoker):
+        def __init__(self):super().__init__(refine=True);self.seen=[]
+        async def invoke(self, **kwargs):
+            self.seen.append(json.loads(kwargs['request']))
+            return await super().invoke(**kwargs)
+    async def run():
+        first=await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        invoker=CapturingInvoker()
+        await local_gold.revise_personal_gold(*source,TypedAuditedAdaptiveSkillCurator(invoker),
+            proposal_id=first.proposal_id,feedback='Keep alignment, change only current guidance.')
+        for payload in invoker.seen:
+            for guide in [payload.get('draft'),payload.get('requested_change',{}).get('previous_draft'),
+                          payload.get('source',{}).get('requested_change',{}).get('previous_draft')]:
+                if guide is not None:
+                    assert 'review_notes' not in guide and 'advisory_review' not in guide
+    asyncio.run(run())

@@ -57,7 +57,7 @@
 3. **修改目标**：希望改变什么，以及必须保留什么。
 4. **验收方式**：修复案例、保留案例和条件变化案例各检查什么。
 
-Agent 审阅保留 `advisory_review.summary`、`findings`、`checks` 和证据引用。检查状态为 `RESOLVED`、`UNRESOLVED`、`DISAGREED` 或 `NOT_ASSESSED`；前两者也是 Agent 的审阅判断，不是独立实验验证。旧记录未注明状态时视为 `NOT_ASSESSED`。存在发现或未解决检查时，策展器可执行现有的一次有界改稿，再保留最终审阅结果；不能无限重试。
+Agent 审阅保留 `advisory_review.summary`、`findings`、`checks` 和证据引用。检查状态为 `RESOLVED`、`UNRESOLVED`、`DISAGREED` 或 `NOT_ASSESSED`；前两者也是 Agent 的审阅判断，不是独立实验验证。旧记录未注明状态时视为 `NOT_ASSESSED`。当前正文和补丁上下文不含历史 `review_notes` / `advisory_review`，避免把不可编辑的旧批注误审为当前操作规则。存在发现或未解决检查时，策展器可执行现有的一次有界改稿；该可选步骤超时或耗尽预算时保留已审初稿、全部审阅意见和失败说明供人审，不追加调用，也不自动批准。首稿或首次审阅本身失败时仍拒绝创建候选。
 
 新的字段补丁修订会把旧自由文本迁移到非空 `decision_rules`。已结构化的版本可只改受影响字段，但不能清空所有规则。保留旧格式的历史记录仍可读取；框架不代写科学规则。
 

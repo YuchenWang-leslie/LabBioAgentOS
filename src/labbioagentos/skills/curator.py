@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from labbioagentos.kernel.errors import KernelDeadlineExceededError
+from labbioagentos.kernel.errors import BudgetExceededError, KernelDeadlineExceededError
 
 from .models import (
     BoundedText,
@@ -88,6 +88,9 @@ for its author. Flag redundant sections or historical checks presented as
 unconditional future work when they obscure what can be reused and what must be
 reconsidered. Do not demand brevity at the expense of a meaningful limitation.
 Final approval belongs to the human, not this review.
+Review only authored operational fields present in draft. Historical review_notes
+and advisory_review in reference material are prior advice, not editable current
+guidance. Do not request edits to them; this audit replaces those annotations.
 Review decision_rules against their stated applicability and evidence. Identify
 source-specific values mistaken for universal constraints, unsupported scope
 widening, and conditional troubleshooting imposed on tasks without that trigger.
@@ -390,6 +393,10 @@ def _requests_refinement(audit: SkillCuratorAudit) -> bool:
     return bool(audit.findings) or any(check.resolution == "UNRESOLVED" for check in audit.checks)
 
 
+def _authored_draft(draft):
+    return draft.model_dump(mode="json", exclude={"review_notes", "advisory_review"})
+
+
 def _feedback_catalog(feedback: str | None) -> list[dict]:
     """Anchor all original text without choosing or interpreting scientific requests."""
     if not feedback:
@@ -600,7 +607,9 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         review_source = SkillSourceProjector.review_view(source)
         instructions = SKILL_CURATOR_ADAPTIVE_INSTRUCTIONS
         if change is not None:
-            requested = change.model_dump(mode="json", exclude_none=True)
+            requested = change.model_dump(mode="json", exclude_none=True, exclude={
+                "previous_draft": {"review_notes", "advisory_review"},
+                "parent_guidance": {"review_notes", "advisory_review"}})
             context["requested_change"] = requested
             review_source["requested_change"] = requested
             self._observe("curator_requested_change", requested)
@@ -621,7 +630,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
                 SKILL_CURATOR_REVISION_INSTRUCTIONS,
                 json.dumps({
                     "source": context,
-                    "draft": initial.model_dump(mode="json"),
+                    "draft": _authored_draft(initial),
                     "audit": audit.model_dump(mode="json"),
                 }, ensure_ascii=False),
                 SkillAdaptiveCuratorDraft,
@@ -629,6 +638,9 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         except KernelDeadlineExceededError:
             return self._reviewed(initial.to_curator_draft(), audit, "initial_after_refinement_timeout",
                                   status_note="Automatic refinement timed out. Review the initial draft and the audit findings.")
+        except BudgetExceededError:
+            return self._reviewed(initial.to_curator_draft(), audit, "initial_after_refinement_budget",
+                status_note="Optional refinement exhausted its model-call budget. The initial draft and its audit are retained for human review; no improvement is claimed.")
         self._observe("curator_revised_adaptive_draft", revised)
         final = await self._audit(review_source, revised, "curator_final_audit")
         return self._reviewed(revised.to_curator_draft(), final, "revised")
@@ -655,12 +667,15 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
             return self._reviewed(initial, audit, "initial")
         try:
             revised = await self._edit(initial, SKILL_CURATOR_REVISION_INSTRUCTIONS + instructions, {
-                "source": context, "draft": initial.model_dump(mode="json"),
+                "source": context, "draft": _authored_draft(initial),
                 "audit": audit.model_dump(mode="json"), "edit_base": "draft",
             })
         except KernelDeadlineExceededError:
             return self._reviewed(initial, audit, "initial_after_refinement_timeout",
                                   status_note="Automatic refinement timed out. Review the initial edits and the audit findings.")
+        except BudgetExceededError:
+            return self._reviewed(initial, audit, "initial_after_refinement_budget",
+                status_note="Optional refinement exhausted its model-call budget. The initial edits and their audit are retained for human review; no improvement is claimed.")
         self._observe("curator_revised_update_draft", revised)
         final = await self._audit(review_source, revised, "curator_final_audit")
         return self._reviewed(revised, final, "revised")
@@ -678,7 +693,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         return result
 
     async def _audit(self, source, draft, kind):
-        payload = {"draft": draft.model_dump(mode="json"), "reference_material": source}
+        payload = {"draft": _authored_draft(draft), "reference_material": source}
         instructions = SKILL_CURATOR_AUDIT_INSTRUCTIONS
         feedback = source.get("requested_change", {}).get("review_feedback")
         catalog = _feedback_catalog(feedback)
