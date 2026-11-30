@@ -59,6 +59,10 @@
 
 Agent 审阅保留 `advisory_review.summary`、`findings`、`checks` 和证据引用。检查状态为 `RESOLVED`、`UNRESOLVED`、`DISAGREED` 或 `NOT_ASSESSED`；前两者也是 Agent 的审阅判断，不是独立实验验证。旧记录未注明状态时视为 `NOT_ASSESSED`。存在发现或未解决检查时，策展器可执行现有的一次有界改稿，再保留最终审阅结果；不能无限重试。
 
+新的字段补丁修订会把旧自由文本迁移到非空 `decision_rules`。已结构化的版本可只改受影响字段，但不能清空所有规则。保留旧格式的历史记录仍可读取；框架不代写科学规则。
+
+有反馈的审阅使用 `SkillFeedbackAudit`：框架把全部原文按机械段落编号（过多短行则完整分块，最多 32 段），Agent 为每段返回一个带状态和理由的 check。`feedback_id` 必须完整、唯一覆盖这些段落，`rule_ids` 必须指向当前确实存在的规则；原文 `feedback_quote` 由框架按 ID 绑定。该编号不判断科学含义，一个长段落里的所有要求仍需 Agent 逐一核对。缺项、重复项或未知引用会拒绝候选，不静默跳过反馈；原待审稿保留。`NOT_ASSESSED` 和 `DISAGREED` 可以如实保留，不会被自动改成已解决。
+
 `gold-review` 显示相对准确上一稿或批准父版的字段对照，区分新增、修改、删除、保留的规则，并报告父版是否已过期。文字未变只说明文本保留，不代表新任务的行为已经保留。
 
 ## KEEP、REVISE、UPDATE 与 FORK

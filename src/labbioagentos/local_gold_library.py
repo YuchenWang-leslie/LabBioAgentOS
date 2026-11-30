@@ -158,14 +158,40 @@ def _advisory_review(review) -> str:
             text += (f"- **{_metadata(category)} · {_metadata(finding.draft_field)}:** "
                      f"{statement}\n  **Rationale:** {rationale}\n\n")
     if review.checks:
-        text += "### Recorded Evidence Checks\n\n"
-        text += "| Field | Resolution | Evidence IDs | Rationale |\n|---|---|---|---|\n"
-        for check in review.checks:
-            resolution = getattr(check, "resolution", "NOT_ASSESSED")
-            values = (check.draft_field, resolution, ", ".join(check.evidence_ids) or "None recorded",
-                      check.rationale)
-            text += "| " + " | ".join(_metadata(value) for value in values) + " |\n"
-        text += "\n"
+        def has_feedback_details(check):
+            return (getattr(check, "feedback_id", None) is not None
+                    or getattr(check, "feedback_quote", None) is not None
+                    or bool(getattr(check, "rule_ids", ())))
+
+        if any(has_feedback_details(check) for check in review.checks):
+            text += "### Recorded Feedback and Evidence Checks\n\n"
+            for index, check in enumerate(review.checks, 1):
+                text += f"#### Check {index}\n\n| Field | Value |\n|---|---|\n"
+                fields = []
+                if has_feedback_details(check):
+                    fields.extend((
+                        ("Feedback ID", getattr(check, "feedback_id", None) or "None recorded"),
+                        ("Original feedback quote", getattr(check, "feedback_quote", None) or "None recorded"),
+                        ("Rule IDs", ", ".join(getattr(check, "rule_ids", ())) or "None recorded"),
+                    ))
+                fields.extend((
+                    ("Draft field", check.draft_field),
+                    ("Resolution", getattr(check, "resolution", "NOT_ASSESSED")),
+                    ("Rationale", check.rationale),
+                    ("Evidence IDs", ", ".join(check.evidence_ids) or "None recorded"),
+                ))
+                text += "".join(f"| {label} | {_metadata(value)} |\n" for label, value in fields)
+                text += "\n"
+        else:
+            # Preserve the compact historical view when no feedback links exist.
+            text += "### Recorded Evidence Checks\n\n"
+            text += "| Field | Resolution | Evidence IDs | Rationale |\n|---|---|---|---|\n"
+            for check in review.checks:
+                resolution = getattr(check, "resolution", "NOT_ASSESSED")
+                values = (check.draft_field, resolution, ", ".join(check.evidence_ids) or "None recorded",
+                          check.rationale)
+                text += "| " + " | ".join(_metadata(value) for value in values) + " |\n"
+            text += "\n"
     return text
 
 

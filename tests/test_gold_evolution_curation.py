@@ -14,6 +14,7 @@ from labbioagentos import local_gold
 from labbioagentos.run_state import RunRecoveryState
 from labbioagentos.skills.curator import TypedAuditedAdaptiveSkillCurator
 from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit
+from labbioagentos.skills.updates import SkillStructuredUpdatePatch, SkillUpdatePatch
 from test_c9_gold_skill_lifecycle import _decide_use, _submit_use
 from test_local_gold import _FixtureCurator, _gold, principal, service
 
@@ -39,30 +40,53 @@ def source(service, principal, tmp_path):
     return app, run_id, principal, workspace
 
 
+def fixture_decision_rule():
+    """Structural fixture content, not a scientific choice for any real task."""
+    return {"rule_id": "current_evidence", "kind": "ADAPT",
+            "guidance": "Choose from the current task evidence.",
+            "applies_when": "A compatible current task requires a fresh choice.",
+            "validation": "Check the choice against the current task requirements."}
+
+
+def fixture_feedback_checks(payload, *, draft_field="description", resolution="NOT_ASSESSED",
+                            rationale="Fixture feedback is recorded without certifying its correction."):
+    return [{"feedback_id": item["feedback_id"], "draft_field": draft_field,
+             "evidence_ids": [], "rationale": rationale, "resolution": resolution}
+            for item in payload.get("feedback_catalog", ())]
+
+
 class RecordingInvoker:
     def __init__(self):
         self.requests = []
 
     async def invoke(self, *, instructions, request, response_model):
         from labbioagentos.skills.models import SkillOutcomeSelection
-        self.requests.append(json.loads(request))
+        payload = json.loads(request)
+        self.requests.append(payload)
         if response_model is SkillOutcomeSelection:
             return SkillOutcomeSelection(
                 research_question="Review the user's requested outcome.",
                 primary_result="No selected report was recorded.", report_anchor_id=None,
                 assessment="INSUFFICIENT_EVIDENCE", explanation="No delivery evidence.",
             )
-        if response_model is SkillCuratorAudit:
-            return SkillCuratorAudit(summary="Advisory review", findings=())
-        if response_model.__name__ == "SkillUpdatePatch":
+        if issubclass(response_model, SkillCuratorAudit):
             return response_model.model_validate_json(json.dumps({
-                "edits": [{"field": "proposed_name", "value": "Agent-written change"}],
+                "summary": "Advisory review", "findings": [],
+                "checks": fixture_feedback_checks(payload),
+            }))
+        if issubclass(response_model, SkillUpdatePatch):
+            edits = [{"field": "proposed_name", "value": "Agent-written change"}]
+            if issubclass(response_model, SkillStructuredUpdatePatch):
+                edits.append({"field": "decision_rules", "value": [fixture_decision_rule()]})
+            return response_model.model_validate_json(json.dumps({
+                "edits": edits,
             }))
         assert response_model is SkillAdaptiveCuratorDraft
         return SkillAdaptiveCuratorDraft.model_validate({
             "proposed_name": "Agent-written change",
             "description": "Conditional update.",
             "procedure": {"applicability": "Compatible observations", "workflow_guidance": ("Inspect inputs.",),
+                          "decision_rules": (fixture_decision_rule(),),
                           "reusable_principles": ("Validate the target.",), "adaptation_points": ({
                               "decision": "Choose evidence", "evidence_requirements": ("Current inputs",),
                               "selection_considerations": ("Scope",),
@@ -148,9 +172,10 @@ async def test_audited_auto_fork_survives_optional_refinement_timeout(source):
         async def invoke(self, *, instructions, request, response_model):
             if response_model is SkillEvolutionDecision:
                 return SkillEvolutionDecision(action="FORK", reason="The designs have different units.")
-            if response_model is SkillCuratorAudit:
-                return SkillCuratorAudit.model_validate_json(json.dumps({
+            if issubclass(response_model, SkillCuratorAudit):
+                return response_model.model_validate_json(json.dumps({
                     "summary": "Check the boundaries of the draft.",
+                    "checks": fixture_feedback_checks(json.loads(request)),
                     "findings": [{"category": "UNSUPPORTED_BY_SOURCE", "draft_field": "description",
                                   "statement": "Check the reported scope.", "rationale": "Review is needed."}],
                 }))

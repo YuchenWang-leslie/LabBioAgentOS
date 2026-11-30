@@ -7,7 +7,8 @@ import pytest
 from labbioagentos import SkillDecisionError, local_gold
 from labbioagentos.skills.curator import TypedAuditedAdaptiveSkillCurator
 from labbioagentos.skills.models import SkillCuratorAudit, SkillProcedureDraft
-from test_gold_evolution_curation import approved_use, source
+from labbioagentos.skills.updates import SkillUpdatePatch
+from test_gold_evolution_curation import approved_use, fixture_feedback_checks, source
 from test_gold_partial_update import RichDraftInvoker
 from test_local_gold import principal, service
 
@@ -20,20 +21,21 @@ class FeedbackInvoker:
     async def invoke(self, *, instructions, request, response_model):
         payload = json.loads(request)
         self.calls.append((instructions, payload, response_model.__name__))
-        if response_model.__name__ == "SkillUpdatePatch":
+        if issubclass(response_model, SkillUpdatePatch):
             field, value = (("parameter_guidance", ["Reconsider current input."])
                             if self.audit_count == 0 else
                             ("applicability", "Compatible inputs with a declared delimiter."))
             return response_model.model_validate_json(json.dumps({
                 "edits": [{"field": field, "value": value}],
             }))
-        assert response_model is SkillCuratorAudit
+        assert issubclass(response_model, SkillCuratorAudit)
         self.audit_count += 1
-        return SkillCuratorAudit.model_validate_json(json.dumps({
+        return response_model.model_validate_json(json.dumps({
             "summary": "Advisory feedback disposition.",
-            "checks": [{"draft_field": "procedure.applicability", "evidence_ids": [],
-                        "rationale": ("Unresolved in the current field." if self.audit_count == 1
-                                      else "Resolved in the current field; no unrelated scope change.")}],
+            "checks": fixture_feedback_checks(payload, draft_field="procedure.applicability",
+                resolution="UNRESOLVED" if self.audit_count == 1 else "RESOLVED",
+                rationale=("Unresolved in the current field." if self.audit_count == 1
+                           else "Resolved in the current field; no unrelated scope change.")),
             "findings": ([{"category": "UNSUPPORTED_BY_SOURCE",
                           "draft_field": "procedure.applicability",
                           "statement": "The requested field correction remains unresolved.",
@@ -69,7 +71,7 @@ async def test_feedback_contract_reaches_both_current_drafts_and_persisted_audit
         proposal_id=first.proposal_id, feedback=feedback,
     )
     assert [call[2] for call in invoker.calls] == [
-        "SkillUpdatePatch", "SkillCuratorAudit", "SkillUpdatePatch", "SkillCuratorAudit",
+        "SkillUpdatePatch", "SkillFeedbackAudit", "SkillUpdatePatch", "SkillFeedbackAudit",
     ]
     edit1, audit1, edit2, audit2 = invoker.calls
     for instructions, _, _ in (edit1, edit2):
@@ -104,12 +106,18 @@ async def test_feedback_contract_reaches_both_current_drafts_and_persisted_audit
 
     persisted = [json.loads(line) for line in boundary_path.read_text().splitlines()]
     audits = [row for row in persisted if row["kind"] in {"curator_audit", "curator_final_audit"}]
-    assert [row["payload"]["checks"] for row in audits] == [
-        [{"draft_field": "procedure.applicability", "evidence_ids": [],
-                       "rationale": "Unresolved in the current field."}],
-        [{"draft_field": "procedure.applicability", "evidence_ids": [],
-          "rationale": "Resolved in the current field; no unrelated scope change."}],
-    ]
+    expected_checks = []
+    for audit, resolution, rationale in (
+        (audit1, "UNRESOLVED", "Unresolved in the current field."),
+        (audit2, "RESOLVED", "Resolved in the current field; no unrelated scope change."),
+    ):
+        checks = fixture_feedback_checks(audit[1], draft_field="procedure.applicability",
+                                          resolution=resolution, rationale=rationale)
+        quotes = {item["feedback_id"]: item["text"] for item in audit[1]["feedback_catalog"]}
+        expected_checks.append([{**check, "feedback_quote": quotes[check["feedback_id"]]}
+                                for check in checks])
+    assert [row["payload"]["checks"] for row in audits] == expected_checks
+    assert candidate.advisory_review.model_dump(mode="json")["checks"] == expected_checks[-1]
     assert source[0].configuration.skill_service.pending_proposal(candidate.proposal_id) == candidate
     assert candidate.revises_proposal_id == first.proposal_id
     lineage = ("source_bundle_id", "source_run_id", "scope", "owner_user_id", "project_id", "lab_id",
@@ -197,7 +205,7 @@ async def test_fresh_fork_feedback_does_not_assume_an_existing_edit_base(source)
     assert "edit_base" not in payload
     assert "previous_draft" not in payload["requested_change"]
     assert "affected fields themselves" not in author_instructions
-    audit_instructions, audit_payload, _ = next(call for call in invoker.calls if call[2] == "SkillCuratorAudit")
+    audit_instructions, audit_payload, _ = next(call for call in invoker.calls if call[2] == "SkillFeedbackAudit")
     assert "resolved, unresolved" in audit_instructions
     assert audit_payload["reference_material"]["requested_change"]["review_feedback"] == feedback
     assert candidate.review_feedback == feedback and candidate.parent_skill_id == parent.skill_id

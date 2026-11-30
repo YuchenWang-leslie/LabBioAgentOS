@@ -884,12 +884,19 @@ class SkillCuratorEvidenceCheck(BaseModel):
     )
     rationale: BoundedText
     resolution: Literal["RESOLVED", "UNRESOLVED", "DISAGREED", "NOT_ASSESSED"] = "NOT_ASSESSED"
+    feedback_id: ShortText | None = None
+    feedback_quote: BoundedText | None = Field(default=None,
+        description="The host binds the original feedback text by its catalog ID; leave null in model output.")
+    rule_ids: tuple[ShortText, ...] = Field(default=(), max_length=32)
 
     @model_serializer(mode="wrap")
     def omit_unassessed_resolution(self, handler):
         result = handler(self)
-        if self.resolution == "NOT_ASSESSED":
+        if self.resolution == "NOT_ASSESSED" and self.feedback_id is None:
             result.pop("resolution", None)
+        for name in ("feedback_id", "feedback_quote", "rule_ids"):
+            if not result.get(name):
+                result.pop(name, None)
         return result
 
 
@@ -911,6 +918,19 @@ class SkillCuratorAudit(BaseModel):
             self.model_dump(mode="python"), label="Skill curator audit"
         )
         return self
+
+
+class SkillFeedbackCheck(SkillCuratorEvidenceCheck):
+    """A current feedback response names one host-supplied original-text segment."""
+
+    feedback_id: ShortText
+    resolution: Literal["RESOLVED", "UNRESOLVED", "DISAGREED", "NOT_ASSESSED"]
+
+
+class SkillFeedbackAudit(SkillCuratorAudit):
+    """New feedback audits require explicit responses; historical audits remain readable."""
+
+    checks: tuple[SkillFeedbackCheck, ...] = Field(min_length=1, max_length=32)
 
 
 SkillCuratorDraft.model_rebuild()

@@ -77,3 +77,13 @@ class SkillUpdatePatch(_Edit):
             target = draft if edit.field in {"proposed_name", "description"} else draft["procedure"]
             target[edit.field] = edit.value
         return SkillCuratorDraft.model_validate(draft)
+
+
+class SkillStructuredUpdatePatch(SkillUpdatePatch):
+    """A new migration must author rules instead of silently retaining legacy-only prose."""
+
+    @model_validator(mode="after")
+    def require_rules_for_migration(self):
+        if not any(edit.field == "decision_rules" and edit.value for edit in self.edits):
+            raise ValueError("A structured Skill migration requires a nonempty decision_rules edit")
+        return self

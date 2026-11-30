@@ -17,6 +17,7 @@ from .models import (
     SkillCurationSourceView,
     SkillCuratorAudit,
     SkillCuratorDraft,
+    SkillFeedbackAudit,
     SkillGuidanceDraft,
     SkillOutcomeReview,
     SkillOutcomeSelection,
@@ -26,7 +27,7 @@ from .models import (
     _reject_unsafe_remote_text,
 )
 from .source import SkillSourceProjector
-from .updates import SkillUpdatePatch
+from .updates import SkillStructuredUpdatePatch, SkillUpdatePatch
 
 
 SOURCE_REQUEST_GUIDANCE = """
@@ -139,6 +140,41 @@ disagree with it. These checks remain advisory; human approval is unchanged.
 Record resolution as RESOLVED, UNRESOLVED, DISAGREED or NOT_ASSESSED for each
 feedback check, retaining its exact draft field or stable rule_id and the
 available evidence references. An unavailable check is not a resolved correction.
+The supplied feedback_catalog contains every nonblank original feedback segment,
+with mechanical IDs rather than host interpretation. Return exactly one check
+per catalog ID, including contextual segments (NOT_ASSESSED is available), and
+no invented IDs. Read each segment fully: a numbered paragraph may contain
+several requirements. Address all of them in the rationale; do not mark the
+paragraph resolved if a requested correction or preservation condition is missing.
+Use rule_ids to reference current authored rules; use the actual draft_field
+for a cleared legacy field or a whole-guide concern. Compare the rules with all
+remaining legacy prose and call out contradictions. Say what valid guidance was
+preserved and what remains unverified. DISAGREED requires an evidence-based
+reason; RESOLVED records your editorial assessment, not experimental success.
+"""
+
+
+SKILL_STRUCTURED_REVISION_INSTRUCTIONS = """
+This revision must produce structured decision_rules, even when the edit base
+is an older free-text guide. Migrate the reusable guidance; do not merely append
+a disclaimer to an unchanged long workflow. Each rule has a stable rule_id,
+kind, guidance, applies_when, and validation. PRESERVE records a constraint to
+keep within its stated scope; ADAPT records a choice needing current-task
+evidence; CONDITIONAL records work only triggered by its stated evidence;
+EXAMPLE records an observed instance without making it a future default.
+Use the kinds supported by the source, without filling a quota or inventing
+scientific rules. A validation names the evidence/check required, not a pass.
+Keep existing rule IDs for unchanged/refined meaning. Preserve unique useful
+conditions, evidence requirements and limitations. For each feedback segment,
+repair the affected rule or explain why it remains pending or is disagreed
+with. Preserve the other valid rules. Retain a short workflow as navigation to
+the rules; remove duplicated statements from legacy lists once their unique
+meaning is safely captured in the rules. Do not delete still-useful guidance
+just to shorten the guide. Source-specific numbers, filenames and design
+choices are conditional examples rather than defaults in a new project.
+Do not put the feedback transcript into the operational rules. Its per-item
+disposition belongs to the separate advisory audit. Catalog metadata may be
+updated only from the supplied source; leave unknown terms unasserted.
 """
 
 
@@ -347,6 +383,25 @@ class SkillCuratorError(RuntimeError):
 def _requests_refinement(audit: SkillCuratorAudit) -> bool:
     """Advisory unresolved feedback can request the same single bounded edit pass."""
     return bool(audit.findings) or any(check.resolution == "UNRESOLVED" for check in audit.checks)
+
+
+def _feedback_catalog(feedback: str | None) -> list[dict]:
+    """Anchor all original text without choosing or interpreting scientific requests."""
+    if not feedback:
+        return []
+    lines = feedback.splitlines(keepends=True)
+    # Keep the full bounded input when many tiny lines exceed the audit capacity.
+    if sum(bool(line.strip()) for line in lines) > 32:
+        lines = [feedback[start:start + 1000] for start in range(0, len(feedback), 1000)]
+    catalog, offset = [], 0
+    for line in lines:
+        text = line.strip()
+        if text:
+            start = offset + len(line) - len(line.lstrip())
+            catalog.append({"feedback_id": f"feedback.{len(catalog) + 1:03d}",
+                "text": text, "start_offset": start, "end_offset": start + len(text)})
+        offset += len(line)
+    return catalog
 
 
 class SkillCuratorPort(ABC):
@@ -574,7 +629,7 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         return self._reviewed(revised.to_curator_draft(), final, "revised")
 
     async def _compose_update(self, context, review_source, change):
-        instructions = (
+        instructions = SKILL_STRUCTURED_REVISION_INSTRUCTIONS + (
             "Return edits to the named fields of the existing Skill. Each edit replaces one "
             "entire field with its supplied value. Omit all unaffected fields. Preserve still "
             "applicable entries inside an edited list. An empty list explicitly removes that "
@@ -606,25 +661,49 @@ class TypedAuditedAdaptiveSkillCurator(SkillCuratorPort):
         return self._reviewed(revised, final, "revised")
 
     async def _edit(self, base, instructions, payload):
-        patch = await self._invoke(instructions, json.dumps(payload, ensure_ascii=False), SkillUpdatePatch)
+        patch_model = SkillUpdatePatch if base.procedure.decision_rules else SkillStructuredUpdatePatch
+        patch = await self._invoke(instructions, json.dumps(payload, ensure_ascii=False), patch_model)
         try:
             result = patch.apply(base)
         except ValidationError as exc:
             raise SkillCuratorError("Curator returned an invalid Skill update") from exc
+        if not result.procedure.decision_rules:
+            raise SkillCuratorError("A structured Skill revision cannot remove all decision rules")
         self._observe("curator_update_fields", {"fields": [edit.field for edit in patch.edits]})
         return result
 
     async def _audit(self, source, draft, kind):
         payload = {"draft": draft.model_dump(mode="json"), "reference_material": source}
-        self._observe(f"{kind}_request", payload)
         instructions = SKILL_CURATOR_AUDIT_INSTRUCTIONS
-        if source.get("requested_change", {}).get("review_feedback"):
+        feedback = source.get("requested_change", {}).get("review_feedback")
+        catalog = _feedback_catalog(feedback)
+        if catalog:
             instructions += SKILL_FEEDBACK_AUDIT_INSTRUCTIONS
+            payload["feedback_catalog"] = catalog
+        self._observe(f"{kind}_request", payload)
         audit = await self._invoke(
             instructions,
             json.dumps(payload, ensure_ascii=False),
-            SkillCuratorAudit,
+            SkillFeedbackAudit if catalog else SkillCuratorAudit,
         )
+        if catalog:
+            quotes = {item["feedback_id"]: item["text"] for item in catalog}
+            ids = [check.feedback_id for check in audit.checks]
+            if len(ids) != len(quotes) or set(ids) != set(quotes):
+                self._observe("curator_feedback_mapping_rejected", {
+                    "reason": "FEEDBACK_COVERAGE", "audit": audit.model_dump(mode="json"),
+                    "expected_feedback_ids": list(quotes)})
+                raise SkillCuratorError("Feedback audit must cover every original feedback ID exactly once")
+            rules = {rule.rule_id for rule in draft.procedure.decision_rules}
+            if any(not set(check.rule_ids).issubset(rules) for check in audit.checks):
+                self._observe("curator_feedback_mapping_rejected", {
+                    "reason": "UNKNOWN_RULE", "audit": audit.model_dump(mode="json"),
+                    "available_rule_ids": sorted(rules)})
+                raise SkillCuratorError("Feedback audit references an unknown current decision rule")
+            value = audit.model_dump(mode="json")
+            for check in value["checks"]:
+                check["feedback_quote"] = quotes[check["feedback_id"]]
+            audit = SkillCuratorAudit.model_validate_json(json.dumps(value, ensure_ascii=False))
         self._observe(kind, audit)
         return audit
 

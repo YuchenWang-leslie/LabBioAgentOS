@@ -310,6 +310,89 @@ def test_export_uses_only_exact_originating_proposal_advisory_review(library):
     assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
 
 
+def test_advisory_checks_without_feedback_keep_historical_rendering():
+    from labbioagentos.local_gold_library import _advisory_review
+    from labbioagentos.skills.models import SkillCuratorAudit, SkillCuratorEvidenceCheck
+
+    check = SkillCuratorEvidenceCheck(
+        draft_field="procedure.workflow_outline", evidence_ids=(), rationale="Fixture check only.",
+    )
+    review = SkillCuratorAudit(summary="Synthetic legacy review.", findings=(), checks=(check,))
+    assert _advisory_review(review) == (
+        "## Advisory Review\n\n"
+        "Agent-authored advice for human review; this is not scientific certification.\n\n"
+        "Synthetic legacy review.\n\n"
+        "### Recorded Evidence Checks\n\n"
+        "| Field | Resolution | Evidence IDs | Rationale |\n|---|---|---|---|\n"
+        "| procedure.workflow\\_outline | NOT\\_ASSESSED | None recorded | Fixture check only. |\n\n"
+    )
+
+
+@pytest.mark.parametrize("resolution", ["RESOLVED", "UNRESOLVED", "DISAGREED", "NOT_ASSESSED"])
+def test_export_preserves_feedback_quote_rule_links_resolution_and_rationale(library, resolution):
+    from labbioagentos.skills.models import SkillCuratorAudit, SkillCuratorEvidenceCheck
+
+    root, service, principal = library
+    quote = "Preserve | this **literal** request.\r\nDo not reinterpret <sample> or `value`."
+    review = SkillCuratorAudit(
+        summary="Synthetic feedback review, not a scientific result.", findings=(),
+        checks=(SkillCuratorEvidenceCheck(
+            feedback_id="feedback-1", feedback_quote=quote,
+            rule_ids=("keep_fixture", "adapt-fixture"), draft_field="procedure.decision_rules",
+            evidence_ids=("fixture-evidence-1",), resolution=resolution,
+            rationale="Fixture rationale | line 1.\nLine 2.",
+        ),),
+    )
+    gold = _approve(service, principal, advisory_review=review)
+    before = service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0]
+    export_gold_library(service, principal)
+    path = root / _export_dirname(gold) / "skill.md"
+    body = path.read_text()
+    assert "### Recorded Feedback and Evidence Checks" in body
+    assert "| Feedback ID | feedback-1 |" in body
+    assert (
+        "| Original feedback quote | Preserve \\| this \\*\\*literal\\*\\* request.<br>"
+        "Do not reinterpret &lt;sample&gt; or \\`value\\`. |"
+    ) in body
+    assert "| Rule IDs | keep\\_fixture, adapt-fixture |" in body
+    expected_resolution = resolution.replace("_", "\\_")
+    assert f"| Resolution | {expected_resolution} |" in body
+    assert "| Rationale | Fixture rationale \\| line 1.<br>Line 2. |" in body
+    assert "| Evidence IDs | fixture-evidence-1 |" in body
+    assert service.store.get_proposal(gold.source_proposal_id).advisory_review.checks[0].feedback_quote == quote
+    assert service.store._connection.execute("SELECT payload FROM skill_store_state").fetchone()[0] == before
+    reopened = build_personal_gold_service(root, principal.user_id)
+    try:
+        export_gold_library(reopened, principal)
+        assert path.read_text() == body
+    finally:
+        close_personal_gold(reopened)
+
+
+def test_mixed_feedback_and_legacy_checks_keep_order_without_invented_links():
+    from labbioagentos.local_gold_library import _advisory_review
+    from labbioagentos.skills.models import SkillCuratorAudit, SkillCuratorEvidenceCheck
+
+    checks = (
+        SkillCuratorEvidenceCheck(draft_field="workflow_outline", evidence_ids=(),
+                                  rationale="Legacy check before feedback."),
+        SkillCuratorEvidenceCheck(draft_field="decision_rules", evidence_ids=(),
+                                  rationale="Linked feedback check.", feedback_id="feedback-2",
+                                  feedback_quote="Retain the supplied fixture rule.", rule_ids=("fixture-rule",),
+                                  resolution="DISAGREED"),
+        SkillCuratorEvidenceCheck(draft_field="known_limitations", evidence_ids=(),
+                                  rationale="Legacy check after feedback."),
+    )
+    body = _advisory_review(SkillCuratorAudit(summary="Synthetic mixed review.", findings=(), checks=checks))
+    first, linked, last = [body.index(check.rationale) for check in checks]
+    assert first < linked < last
+    assert body.count("| Feedback ID |") == body.count("| Original feedback quote |") == 1
+    assert body.count("| Rule IDs |") == 1
+    assert body.count("| Resolution | NOT\\_ASSESSED |") == 2
+    assert "| Resolution | DISAGREED |" in body
+    assert "| Rule IDs | fixture-rule |" in body
+
+
 @pytest.mark.parametrize("edited", [False, True])
 def test_legacy_export_upgrade_requires_exact_original_bytes(library, monkeypatch, edited):
     from labbioagentos import local_gold_library as exports

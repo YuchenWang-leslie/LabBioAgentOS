@@ -1,0 +1,161 @@
+"""A revision cannot silently skip structure or the provided feedback record."""
+
+import asyncio
+import json
+
+import pytest
+
+from labbioagentos import local_gold
+from labbioagentos.skills.curator import SkillCuratorError, TypedAuditedAdaptiveSkillCurator, _feedback_catalog
+from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit, SkillFeedbackAudit
+from labbioagentos.skills.updates import SkillUpdatePatch
+from test_gold_evolution_curation import RecordingInvoker, source
+from test_local_gold import principal, service
+
+
+def fixture_rule():
+    return {'rule_id':'identity', 'kind':'PRESERVE',
+            'guidance':'Retain authorized identity alignment.',
+            'applies_when':'The current export requires identity alignment.',
+            'validation':'Compare the permitted input and output identities.'}
+
+
+class LegacySourceInvoker(RecordingInvoker):
+    async def invoke(self, **kwargs):
+        value=await super().invoke(**kwargs)
+        if isinstance(value, SkillAdaptiveCuratorDraft):
+            value=value.model_copy(update={'procedure':value.procedure.model_copy(update={'decision_rules':()})})
+        return value
+
+
+class UnstructuredInvoker(RecordingInvoker):
+    async def invoke(self, *, instructions, request, response_model):
+        if issubclass(response_model, SkillUpdatePatch):
+            return response_model.model_validate_json(json.dumps({
+                'edits':[{'field':'description','value':'Revised wording.'}],
+            }))
+        return await super().invoke(instructions=instructions, request=request, response_model=response_model)
+
+
+class UncheckedInvoker(RecordingInvoker):
+    async def invoke(self, *, instructions, request, response_model):
+        if issubclass(response_model, SkillUpdatePatch):
+            return response_model.model_validate_json(json.dumps({
+                'edits':[{'field':'decision_rules','value':[fixture_rule()]}],
+            }))
+        if issubclass(response_model, SkillCuratorAudit):
+            return response_model.model_validate_json(json.dumps({'summary':'Advice.', 'findings':[], 'checks':[]}))
+        return await super().invoke(instructions=instructions, request=request, response_model=response_model)
+
+
+@pytest.mark.parametrize('invoker_type',[UnstructuredInvoker, UncheckedInvoker])
+def test_revision_rejects_missing_structure_or_feedback_checks_before_supersession(source, invoker_type):
+    async def run():
+        first = await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        with pytest.raises(SkillCuratorError):
+            await local_gold.revise_personal_gold(*source,
+                TypedAuditedAdaptiveSkillCurator(invoker_type()), proposal_id=first.proposal_id,
+                feedback='Keep valid identity alignment.\nRemove unrelated repeated checks.')
+        assert source[0].configuration.skill_service.pending_proposal(first.proposal_id) == first
+    asyncio.run(run())
+
+
+class MappedInvoker(UncheckedInvoker):
+    def __init__(self, *, violation=None, resolution='RESOLVED', refine=False):
+        super().__init__()
+        self.violation = violation
+        self.resolution = resolution
+        self.refine = refine
+        self.audit_count = 0
+        self.models = []
+
+    async def invoke(self, *, instructions, request, response_model):
+        payload = json.loads(request)
+        self.models.append(response_model.__name__)
+        if issubclass(response_model, SkillUpdatePatch):
+            edits = ([{'field':'decision_rules','value':[]}] if self.violation=='clear_rules' and self.audit_count
+                     else [{'field':'description','value':'Updated guide.'}] if self.audit_count
+                     else [{'field':'decision_rules','value':[fixture_rule()]}])
+            return response_model.model_validate_json(json.dumps({'edits':edits}))
+        if issubclass(response_model, SkillFeedbackAudit):
+            self.audit_count += 1
+            checks = [{'feedback_id':item['feedback_id'], 'draft_field':'procedure.decision_rules.identity',
+                       'evidence_ids':[], 'rule_ids':['identity'], 'feedback_quote':'A fake quote to be replaced.',
+                       'resolution':('UNRESOLVED' if self.refine and self.audit_count==1 else self.resolution),
+                       'rationale':'Retain valid identity alignment; adjust only the requested wording.'}
+                      for item in payload['feedback_catalog']]
+            if self.violation=='missing':checks=checks[:-1]
+            if self.violation=='duplicate':checks[-1]=checks[0]
+            if self.violation=='unknown_id':checks[-1]['feedback_id']='invented'
+            if self.violation=='unknown_rule':checks[-1]['rule_ids']=['invented']
+            return response_model.model_validate_json(json.dumps({'summary':'Review.', 'findings':[], 'checks':checks}))
+        return await super().invoke(instructions=instructions, request=request, response_model=response_model)
+
+
+def test_revision_migrates_once_preserves_rules_on_local_edit_and_binds_each_original_feedback(source):
+    async def run():
+        first = await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        invoker = MappedInvoker(refine=True)
+        feedback = 'Keep valid identity alignment.\n\nRemove unrelated repeated checks.'
+        revised = await local_gold.revise_personal_gold(*source,
+            TypedAuditedAdaptiveSkillCurator(invoker), proposal_id=first.proposal_id, feedback=feedback)
+        assert invoker.models == ['SkillStructuredUpdatePatch','SkillFeedbackAudit',
+                                  'SkillUpdatePatch','SkillFeedbackAudit']
+        assert revised.procedure.decision_rules[0].rule_id=='identity'
+        assert revised.procedure.workflow_outline==first.procedure.workflow_outline
+        checks = revised.advisory_review.checks
+        assert [c.feedback_quote for c in checks]==['Keep valid identity alignment.','Remove unrelated repeated checks.']
+        assert [c.feedback_id for c in checks]==['feedback.001','feedback.002']
+        assert all(c.resolution=='RESOLVED' and c.rule_ids==('identity',) for c in checks)
+        stored=source[0].configuration.skill_service.pending_proposal(revised.proposal_id)
+        assert stored.advisory_review==revised.advisory_review
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('violation',['missing','duplicate','unknown_id','unknown_rule','clear_rules'])
+def test_incomplete_feedback_maps_or_removed_rule_set_cannot_replace_pending_draft(source, violation):
+    async def run():
+        first=await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        with pytest.raises(SkillCuratorError):
+            await local_gold.revise_personal_gold(*source,
+                TypedAuditedAdaptiveSkillCurator(MappedInvoker(violation=violation,refine=violation=='clear_rules')),
+                proposal_id=first.proposal_id, feedback='Preserve valid alignment.\nRemove irrelevant work.')
+        assert source[0].configuration.skill_service.pending_proposal(first.proposal_id)==first
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('resolution',['UNRESOLVED','DISAGREED','NOT_ASSESSED'])
+def test_feedback_status_is_not_automatically_promoted_to_resolved(source, resolution):
+    async def run():
+        first=await local_gold.propose_from_completed_run(*source,
+            TypedAuditedAdaptiveSkillCurator(LegacySourceInvoker()))
+        invoker=MappedInvoker(resolution=resolution)
+        revised=await local_gold.revise_personal_gold(*source,
+            TypedAuditedAdaptiveSkillCurator(invoker),proposal_id=first.proposal_id,feedback='Keep a reviewable identity mapping.')
+        assert revised.advisory_review.checks[0].resolution==resolution
+        assert invoker.audit_count==(2 if resolution=='UNRESOLVED' else 1)
+        assert source[0].configuration.skill_service.pending_proposal(revised.proposal_id)==revised
+    asyncio.run(run())
+
+
+def test_many_feedback_lines_are_anchored_without_silent_loss_or_scientific_classification():
+    feedback='\n'.join(f'Line {i}: retain its literal meaning.' for i in range(60))
+    catalog=_feedback_catalog(feedback)
+    assert len(catalog)<=32
+    covered=set()
+    for item in catalog:
+        start,end=item['start_offset'],item['end_offset']
+        assert feedback[start:end]==item['text']
+        covered.update(range(start,end))
+    assert all(i in covered for i,c in enumerate(feedback) if not c.isspace())
+
+
+def test_explicit_unassessed_feedback_check_roundtrips_through_typed_finalization():
+    value={'summary':'Context is not a correction.','findings':[], 'checks':[{
+        'feedback_id':'feedback.001','draft_field':'procedure.applicability',
+        'evidence_ids':[],'rule_ids':[],'resolution':'NOT_ASSESSED','rationale':'No scientific verdict.'}]}
+    parsed=SkillFeedbackAudit.model_validate_json(json.dumps(value))
+    assert SkillFeedbackAudit.model_validate_json(parsed.model_dump_json())==parsed

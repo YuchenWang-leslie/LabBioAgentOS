@@ -8,7 +8,10 @@ from labbioagentos import SkillDecisionError
 from labbioagentos import local_gold
 from labbioagentos.skills.curator import SkillCuratorError, TypedAuditedAdaptiveSkillCurator
 from labbioagentos.skills.models import SkillAdaptiveCuratorDraft, SkillCuratorAudit, SkillProcedureDraft
-from test_gold_evolution_curation import RecordingInvoker, approved_use, source
+from labbioagentos.skills.updates import SkillStructuredUpdatePatch, SkillUpdatePatch
+from test_gold_evolution_curation import (
+    RecordingInvoker, approved_use, fixture_decision_rule, fixture_feedback_checks, source,
+)
 from test_local_gold import principal, service
 
 
@@ -22,16 +25,25 @@ class PatchInvoker(RecordingInvoker):
 
     async def invoke(self, *, instructions, request, response_model):
         self.response_models.append(response_model.__name__)
-        if response_model.__name__ == "SkillUpdatePatch":
+        if issubclass(response_model, SkillUpdatePatch):
             self.requests.append(json.loads(request))
-            return response_model.model_validate_json(json.dumps(next(self.responses)))
-        if response_model is SkillCuratorAudit:
+            response = next(self.responses)
+            if (issubclass(response_model, SkillStructuredUpdatePatch)
+                    and not any(edit["field"] == "decision_rules" for edit in response["edits"])):
+                response = {**response, "edits": [*response["edits"],
+                    {"field": "decision_rules", "value": [fixture_decision_rule()]}]}
+            return response_model.model_validate_json(json.dumps(response))
+        if issubclass(response_model, SkillCuratorAudit):
             self.audit_count += 1
-            self.requests.append(json.loads(request))
+            payload = json.loads(request)
+            self.requests.append(payload)
             findings = [{"category": "UNSUPPORTED_BY_SOURCE", "draft_field": "description",
                          "statement": "Clarify this description.", "rationale": "It is ambiguous."}]
+            needs_revision = self.request_revision and self.audit_count == 1
             return response_model.model_validate_json(json.dumps({
-                "summary": "Review.", "findings": findings if self.request_revision and self.audit_count == 1 else [],
+                "summary": "Review.", "findings": findings if needs_revision else [],
+                "checks": fixture_feedback_checks(payload,
+                    resolution="UNRESOLVED" if needs_revision else "NOT_ASSESSED"),
             }))
         return await super().invoke(instructions=instructions, request=request, response_model=response_model)
 
@@ -80,7 +92,7 @@ async def test_pending_feedback_edits_exact_draft_without_changing_lineage(sourc
         *source, TypedAuditedAdaptiveSkillCurator(editor), proposal_id=first.proposal_id,
         feedback="Clarify only the description and the task choice.",
     )
-    assert editor.response_models == ["SkillUpdatePatch", "SkillCuratorAudit"] * 2
+    assert editor.response_models == ["SkillUpdatePatch", "SkillFeedbackAudit"] * 2
     request = editor.requests[0]
     assert request["edit_base"] == "previous_draft"
     assert request["requested_change"]["previous_draft"]["proposed_name"] == first.proposed_name
@@ -101,7 +113,7 @@ async def test_pending_feedback_edits_exact_draft_without_changing_lineage(sourc
         *source, TypedAuditedAdaptiveSkillCurator(clearer), proposal_id=revised.proposal_id,
         feedback="Explicitly remove the obsolete limitation section.",
     )
-    assert clearer.response_models == ["SkillUpdatePatch", "SkillCuratorAudit"]
+    assert clearer.response_models == ["SkillUpdatePatch", "SkillFeedbackAudit"]
     assert cleared.procedure == revised.procedure.model_copy(update={"known_limitations": ()})
     assert tuple(getattr(cleared, key) for key in lineage) == tuple(getattr(first, key) for key in lineage)
     assert cleared.revises_proposal_id == revised.proposal_id
@@ -143,7 +155,7 @@ async def test_audited_feedback_draft_survives_automatic_refinement_timeout(sour
 
     class TimedEditor(PatchInvoker):
         async def invoke(self, *, instructions, request, response_model):
-            if response_model.__name__ == "SkillUpdatePatch" and self.audit_count:
+            if issubclass(response_model, SkillUpdatePatch) and self.audit_count:
                 raise KernelDeadlineExceededError()
             return await super().invoke(instructions=instructions, request=request, response_model=response_model)
 
@@ -155,6 +167,7 @@ async def test_audited_feedback_draft_survives_automatic_refinement_timeout(sour
     assert revised.description == "Verified initial correction."
     assert revised.parent_skill_id == parent.skill_id
     assert revised.procedure.known_failure_modes == parent.procedure.known_failure_modes
+    assert revised.procedure.decision_rules
     assert any("timed out" in note for note in revised.review_notes)
     assert "Clarify this description." in revised.review_notes
     assert source[0].configuration.skill_service.pending_proposal(revised.proposal_id) == revised
@@ -175,8 +188,11 @@ async def test_update_merge_preserves_parent_sections_and_legacy_contract_throug
     assert result.proposed_name == parent.name and result.description == edits[1]["edits"][0]["value"]
     assert result.procedure.parameter_guidance == tuple(edits[0]["edits"][0]["value"])
     editable = set(SkillProcedureDraft.model_fields)
-    assert result.procedure.model_dump(include=editable-{"parameter_guidance"}) == parent.procedure.model_dump(
-        include=editable-{"parameter_guidance"})
+    assert result.procedure.model_dump(include=editable-{"parameter_guidance", "decision_rules"}) == parent.procedure.model_dump(
+        include=editable-{"parameter_guidance", "decision_rules"})
+    assert not parent.procedure.decision_rules and result.procedure.decision_rules
+    assert recorder.response_models == ["SkillOutcomeSelection", "SkillStructuredUpdatePatch",
+                                        "SkillCuratorAudit", "SkillUpdatePatch", "SkillCuratorAudit"]
     assert [r["draft"]["procedure"]["known_failure_modes"] for r in recorder.requests if "reference_material" in r] == [
         list(parent.procedure.known_failure_modes), list(parent.procedure.known_failure_modes)]
     assert source[0].configuration.skill_service.pending_proposal(result.proposal_id) == result
