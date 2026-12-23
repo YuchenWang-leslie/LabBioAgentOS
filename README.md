@@ -155,6 +155,8 @@ the [local workspace guide](docs/LOCAL_WORKSPACES.md) and
 
 ## Documentation
 
+- [Skill reuse, local edits and verification · 按需复用、局部修订与复核](docs/SKILL_REUSE.md)
+
 - [工程交接与运行手册（安装、启动、模型 API、Python API、Apptainer、配置与运维）](docs/ENGINEERING_HANDOFF.md)
 
 ## Citation and attribution
